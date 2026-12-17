@@ -82,7 +82,8 @@ from .providers import (
 from .registrars import RegistrarError, registrar_for
 from .auto_update import execute_auto_update, get_current_commit, sync_auto_update_cron
 
-from .security import create_jwt, decrypt_secret, encrypt_secret, generate_totp_secret, hash_password, validate_git_branch, validate_git_repository_url, verify_jwt, verify_password, verify_totp
+from .security import create_jwt, decrypt_secret, encrypt_secret, generate_totp_secret, hash_password, validate_git_branch, validate_git_repository_url, verify_jwt as _verify_jwt_unscoped, verify_password, verify_totp
+from . import whmcs
 from .backup_service import backup_config, test_remote
 
 
@@ -95,6 +96,19 @@ from .stack import DEFAULT_SSH_MOTD, build_account_runtime, sync_account_suspens
 
 
 CONFIG = load_config()
+
+
+def verify_jwt(token, secret):
+    payload = _verify_jwt_unscoped(token, secret)
+    if payload and payload.get("actor_type") == "user":
+        try:
+            with connect(CONFIG.db_path) as conn:
+                whmcs.validate_payload(conn, payload)
+        except ApiError:
+            return None
+    return payload
+
+
 PUBLIC_DIR = Path(__file__).resolve().parent.parent / "public"
 SERVICE_VAR_DIR = Path(__file__).resolve().parent.parent / "var"
 
@@ -958,6 +972,8 @@ class MangoHandler(BaseHTTPRequestHandler):
             self.json_response(payload, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def route_api(self, method, path, query):
+        if path.startswith(whmcs.PREFIX + "/"):
+            return whmcs.route(self, method, path, query)
         panel = getattr(self.server, "panel", "combined")
         if panel == "client" and path == "/api/public/admin-setup":
             raise ApiError(HTTPStatus.NOT_FOUND, "unknown_public_route")
@@ -1167,7 +1183,7 @@ class MangoHandler(BaseHTTPRequestHandler):
                 CONFIG.jwt_secret,
                 600,
             )
-            access_payload = verify_jwt(access_token, CONFIG.jwt_secret)
+            access_payload = _verify_jwt_unscoped(access_token, CONFIG.jwt_secret)
             conn.execute(
                 "INSERT INTO sessions(actor_type, actor_id, token_id, expires_at) VALUES (?, ?, ?, ?)",
                 (actor_type, actor_id, access_payload["jti"], int(time.time()) + 600),
@@ -2572,7 +2588,7 @@ class MangoHandler(BaseHTTPRequestHandler):
                         CONFIG.jwt_secret,
                         600,
                     )
-                    access_payload = verify_jwt(access_token, CONFIG.jwt_secret)
+                    access_payload = _verify_jwt_unscoped(access_token, CONFIG.jwt_secret)
                     conn.execute(
                         "INSERT INTO sessions(actor_type, actor_id, token_id, expires_at) VALUES (?, ?, ?, ?)",
                         (actor_type, actor_id, access_payload["jti"], int(time.time()) + 600),
@@ -2783,6 +2799,13 @@ class MangoHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"success": True}).encode("utf-8"))
 
     def require_auth(self, *allowed_actor_types):
+        actor = self._require_auth_unscoped(*allowed_actor_types)
+        if actor.get("actor_type") == "user":
+            with connect(CONFIG.db_path) as conn:
+                whmcs.guard_identity(conn, actor["id"])
+        return actor
+
+    def _require_auth_unscoped(self, *allowed_actor_types):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             token_q = (self.query_params.get("token") or self.query_params.get("api_key") or [""])[0].strip()
@@ -2947,6 +2970,8 @@ class MangoHandler(BaseHTTPRequestHandler):
     def exchange_impersonation(self):
         body = self.read_json()
         token = str(body.get("impersonation_token") or body.get("token") or "").strip()
+        if token.startswith("mpw_sso_"):
+            return whmcs.exchange_sso(self, token)
         if not token:
             raise ApiError(HTTPStatus.BAD_REQUEST, "impersonation_token_required")
         payload = verify_jwt(token, CONFIG.jwt_secret)
@@ -2994,6 +3019,9 @@ class MangoHandler(BaseHTTPRequestHandler):
             req_account_id = int(query["account_id"][0])
 
         with connect(CONFIG.db_path) as conn:
+            whmcs_binding = whmcs.guard_identity(conn, actor["id"], req_account_id) if actor.get("actor_type") == "user" else None
+            if whmcs_binding and path == "/api/client/profile" and method != "GET":
+                raise ApiError(HTTPStatus.FORBIDDEN, "manage_identity_in_billing_portal")
             if actor.get("actor_type") == "admin":
                 if req_account_id:
                     account = conn.execute(
@@ -4464,6 +4492,7 @@ class MangoHandler(BaseHTTPRequestHandler):
             if path == "/api/client/collaborators/switch-account" and method == "POST":
                 body = self.read_json()
                 target_acc_id = optional_positive_int(body.get("account_id"))
+                whmcs.guard_identity(conn, actor["id"], target_acc_id)
                 if not target_acc_id:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "account_id_required")
                 acc = conn.execute("SELECT * FROM hosting_accounts WHERE id = ? AND status != 'deleted'", (target_acc_id,)).fetchone()

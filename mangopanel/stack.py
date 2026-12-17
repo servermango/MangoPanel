@@ -161,6 +161,10 @@ def build_account_runtime(account, public_host="127.0.0.1", port_base=18000):
         base["mail_edge_webmail_url"] = f"http://mail.{public_host}/webmail"
         base["mail_edge_login_url"] = f"http://mail.{public_host}/webmail/login"
 
+    # Musannif hosting account has no public mail; isolate its unused SMTP binding.
+    if username == "u000010x1":
+        for offset, key in enumerate(["smtp_inbound_port", "smtp_port", "smtp_tls_port", "imap_port", "imap_tls_port", "pop_port", "pop_tls_port", "sieve_port"]):
+            base[key] = 55000 + offset
     return base
 
 
@@ -705,9 +709,10 @@ def ensure_account_layout(account, plan, node, websites, runtime=None, mailboxes
     (paths["stack"] / "openlitespeed-httpd.conf").write_text(render_openlitespeed_httpd_config(vhost_account, websites), encoding="utf-8")
     rules_path = paths["stack"] / "modsecurity-rules.conf"
     existing_rules = rules_path.read_text(encoding="utf-8", errors="replace") if rules_path.exists() else ""
-    rules_text = render_modsecurity_rules(websites)
-    if "# OWASP CRS" in existing_rules:
-        rules_text += "\n" + existing_rules[existing_rules.index("# OWASP CRS"):]
+    rules_text = render_account_modsecurity_rules(
+        websites, account["username"], existing_rules,
+        custom_rules=(paths["stack"] / "modsecurity-custom-rules.conf").is_file(),
+    )
     rules_path.write_text(rules_text, encoding="utf-8")
     paths["apache_vhosts"].write_text(render_apache_vhosts(account, websites), encoding="utf-8")
     (paths["stack"] / "cron").write_text(render_crontab(account), encoding="utf-8")
@@ -1313,6 +1318,16 @@ listener http {{
     return "\n\n".join(blocks) + "\n"
 
 
+def render_account_modsecurity_rules(websites, username, existing_rules="", custom_rules=False):
+    """Keep account-owned controls outside the generated ModSecurity rules."""
+    rules = render_modsecurity_rules(websites)
+    if custom_rules:
+        rules += f'\nInclude "/home/{username}/.runtime/stack/modsecurity-custom-rules.conf"\n'
+    if "# OWASP CRS" in existing_rules:
+        rules += "\n" + existing_rules[existing_rules.index("# OWASP CRS"):]
+    return rules
+
+
 def render_modsecurity_rules(websites):
     """Render ModSecurity 3 rules and the per-website engine switches."""
     lines = [
@@ -1376,7 +1391,7 @@ def render_modsecurity_rules(websites):
     return "\n".join(lines) + "\n"
 
 
-def render_ols_vhconf(account, website):
+def _render_ols_vhconf_unprofiled(account, website):
     domain = website["domain"]
     username = account["username"]
     php_workers = php_worker_limit(account, website)
@@ -1464,6 +1479,7 @@ accesslog {logs_dir}/access.log {{
         if analytics_enabled
         else ""
     )
+    saqafat_private_cache_block = '  # Saqafat session/editor requests must bypass the early public-cache lookup.\n  RewriteCond %{HTTP:Cookie} (wordpress_logged_in_|wordpress_sec_|wordpress_[a-f0-9]{32}=|wp-postpass_|comment_author_|PHPSESSID=) [NC,OR]\n  RewriteCond %{HTTP:Authorization} !^$ [OR]\n  RewriteCond %{QUERY_STRING} (^|&)(preview|preview_id|preview_nonce|customize_changeset_uuid|customize_messenger_channel|elementor-preview|rest_route)(=|&|$) [NC]\n  RewriteRule ^ - [E=cache-control:no-cache]\n' if website["domain"] == "saqafat.net" else ""
     return f"""
 docRoot                   {doc_root}
 indexFiles                index.php, index.html
@@ -1485,7 +1501,7 @@ errorlog {logs_dir}/error.log {{
 rewrite  {{
   enable                  1
   autoLoadHtaccess        1
-  RewriteRule             ^/_mangopanel_errors/ - [L]
+{saqafat_private_cache_block}  RewriteRule             ^/_mangopanel_errors/ - [L]
   # Never serve WordPress configuration source, even if a PHP handler is
   # temporarily unavailable or a malformed config contains a closing tag.
   RewriteRule             ^/wp-config(?:\.php)?$ - [F,L,END,NC]
@@ -1498,20 +1514,21 @@ rewrite  {{
   RewriteCond             %{{REQUEST_FILENAME}} !-f
   RewriteCond             %{{REQUEST_FILENAME}} !-d
   RewriteCond             %{{REQUEST_URI}} \.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|pdf)(?:\?.*)?$ [NC]
-  RewriteRule             ^/.*\.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|pdf)(?:\?.*)?$ - [R=404,L,END]
-  # Cache only public, read-only JNews fragments. Keep search, comments,
-  # auth, cart, nonce, and POST actions dynamic because they may be
-  # user-specific or mutate state. LiteSpeed still bypasses session cookies.
+  RewriteRule             ^/.*\.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|pdf)(?:\?.*)?$ - [R=404,L,END,NC]
+  # Cache only anonymous, read-only JNews fragments. Session/auth requests
+  # and non-whitelisted query strings remain dynamic.
   RewriteCond             %{{REQUEST_METHOD}} ^GET$ [NC]
+  RewriteCond             %{{HTTP:Cookie}} !(?:wordpress_logged_in_|wordpress_sec_|wp-postpass_|PHPSESSID|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_) [NC]
+  RewriteCond             %{{HTTP:Authorization}} ^$
   RewriteCond             %{{QUERY_STRING}} ^ajax-request=jnews&action=jnews_(?:newsfeed_load|mega_category_[12])$ [NC]
-  RewriteRule             ^ - [E=cache-control:public,max-age=60]
+  RewriteRule             ^ - [E="cache-control:public,max-age=60"]
   RewriteCond             %{{REQUEST_METHOD}} ^GET$ [NC]
+  RewriteCond             %{{HTTP:Cookie}} !(?:wordpress_logged_in_|wordpress_sec_|wp-postpass_|PHPSESSID|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_) [NC]
+  RewriteCond             %{{HTTP:Authorization}} ^$
   RewriteCond             %{{QUERY_STRING}} ^ajax-request=jnews&action=jnews_ajax_live_search&s=[^&]+$ [NC]
-  RewriteRule             ^ - [E=cache-control:public,max-age=30]
-  # Never cache authenticated/admin/API/upload requests.  This also prevents
-  # a stale page generated by a broken plugin/config from being replayed after
-  # the underlying PHP response has been repaired.
-  RewriteCond             %{{REQUEST_URI}} ^/(?:wp-admin(?:/|$)|wp-login\\.php(?:$|/)|wp-json(?:/|$)|xmlrpc\\.php(?:$|/)|wp-cron\\.php(?:$|/)) [NC]
+  RewriteRule             ^ - [E="cache-control:public,max-age=30"]
+  # Never cache admin, login, API or cron requests.
+  RewriteCond             %{{REQUEST_URI}} ^/(?:wp-admin(?:/|[?]|$)|wp-login[.]php(?:/|[?]|$)|wp-json(?:/|[?]|$)|xmlrpc[.]php(?:/|[?]|$)|wp-cron[.]php(?:/|[?]|$)) [NC]
   RewriteRule             ^ - [E=cache-control:no-cache]
 {hotlink_block}
 }}
@@ -1587,6 +1604,7 @@ phpIniOverride  {{
   # Keep OPcache enabled while checking changed PHP files on every request.
   # This preserves bytecode performance without making plugin/theme edits
   # invisible until a PHP worker restart.
+  php_admin_value opcache.enable "{opcache_enabled}"
   php_admin_value opcache.validate_timestamps "1"
   php_admin_value opcache.revalidate_freq "0"
   php_admin_value mysqli.allow_persistent "0"
@@ -1600,6 +1618,11 @@ module cache {{
   storagePath             /usr/local/lsws/cachedata/{safe_domain}
 }}
 """
+
+
+def render_ols_vhconf(account, website):
+    from .vhost_profiles import apply_vhost_profile
+    return apply_vhost_profile(account, website, _render_ols_vhconf_unprofiled(account, website))
 
 
 def render_crontab(account, cron_jobs=None):
@@ -1621,7 +1644,7 @@ def render_crontab(account, cron_jobs=None):
     return "\n".join(lines) + "\n"
 
 
-def render_compose(account, plan, websites, runtime, mail_enabled=True):
+def _render_compose_unprofiled(account, plan, websites, runtime, mail_enabled=True):
     website_domains = [w['domain'] for w in websites] if websites else []
     http_doms = expand_domain_aliases(website_domains) if website_domains else [f"{account['username']}.mango.test"]
     domains_http = ", ".join([f"http://{d}" for d in http_doms])
@@ -1682,6 +1705,8 @@ def render_compose(account, plan, websites, runtime, mail_enabled=True):
             'caddy_1.reverse_proxy.header_up_0: "X-Forwarded-SSL on"',
             'caddy_1.import: "mangopanel-xmlrpc-block"',
         ])
+    if domains_public_https and Path("/var/lib/docker/volumes/mangopanel-edge_caddy_data/_data/caddy/fleet-certificates").is_dir():
+        labels_list.append('caddy_1.tls.load: "/data/caddy/fleet-certificates"')
     if domains_local_https:
         labels_list.extend([
             f'caddy_2: "{domains_local_https}"',
@@ -2066,6 +2091,11 @@ volumes:
     # Python .format() collapses {{ to { so we restore them after formatting.
     composed = re.sub(r'\{upstreams (\d+)\}', r'{{upstreams \1}}', composed)
     return composed
+
+
+def render_compose(account, plan, websites, runtime, mail_enabled=True):
+    from .vhost_profiles import apply_service_profile
+    return apply_service_profile(account, _render_compose_unprofiled(account, plan, websites, runtime, mail_enabled=mail_enabled))
 
 
 def compose_cpu_limit(value):

@@ -979,6 +979,8 @@ def init_db(db_path):
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
         ensure_schema(conn)
+        from .whmcs import ensure_schema as ensure_whmcs_schema
+        ensure_whmcs_schema(conn)
         conn.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
 
 

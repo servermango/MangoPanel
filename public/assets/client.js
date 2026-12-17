@@ -5094,8 +5094,15 @@ function setupClientTooltips() {
 async function initClientPortal() {
   const urlHashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
   const impersonationToken = urlHashParams.get("mp_impersonation_token") || urlHashParams.get("mp_access_token");
+  const whmcsSso = impersonationToken?.startsWith("mpw_sso_");
   if (impersonationToken) {
     localStorage.removeItem("mp_selected_account_id");
+    if (whmcsSso) {
+      localStorage.removeItem("mp_client_token");
+      localStorage.removeItem("mp_reseller_token");
+      localStorage.removeItem("token");
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
     try {
       const response = await fetch("/api/client/auth/exchange-impersonation", {
         method: "POST",
@@ -5105,12 +5112,12 @@ async function initClientPortal() {
       const data = await response.json();
       if (response.ok && data.access_token) {
         localStorage.setItem("mp_client_token", data.access_token);
-      } else {
+      } else if (!whmcsSso) {
         localStorage.setItem("mp_client_token", impersonationToken);
       }
     } catch (err) {
       console.error("Exchange impersonation token failed:", err);
-      localStorage.setItem("mp_client_token", impersonationToken);
+      if (!whmcsSso) localStorage.setItem("mp_client_token", impersonationToken);
     } finally {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
     }

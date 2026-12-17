@@ -777,7 +777,9 @@ class Agent:
             results = []
             accounts = db_conn.execute("SELECT * FROM hosting_accounts ORDER BY id").fetchall()
             for account in accounts:
-                websites = db_conn.execute("SELECT * FROM websites WHERE account_id = ?", (account["id"],)).fetchall()
+                if str(account["status"] or "").lower() in {"hard_suspended", "suspended", "stopped", "deleted", "migrated"}:
+                    continue
+                websites = db_conn.execute("SELECT * FROM websites WHERE account_id = ? AND status <> 'migrated'", (account["id"],)).fetchall()
                 if not websites:
                     continue
                 expected_domains = expand_domain_aliases([w["domain"] for w in websites])
@@ -3006,7 +3008,7 @@ class Agent:
         node = conn.execute("SELECT * FROM nodes WHERE id = ?", (account["node_id"],)).fetchone()
         if plan and str(plan["analytics_mode"] if "analytics_mode" in plan.keys() else "on").lower() == "disabled":
             conn.execute("UPDATE websites SET analytics_enabled = 0 WHERE account_id = ?", (account_id,))
-        websites = conn.execute("SELECT * FROM websites WHERE account_id = ? ORDER BY id", (account_id,)).fetchall()
+        websites = conn.execute("SELECT * FROM websites WHERE account_id = ? AND status <> 'migrated' ORDER BY id", (account_id,)).fetchall()
         hotlink_settings = conn.execute("SELECT * FROM hotlink_settings WHERE account_id = ?", (account_id,)).fetchone()
         hotlink_allowed = [line.strip() for line in (hotlink_settings["allowed_domains"] if hotlink_settings else "").splitlines() if line.strip()]
         hotlink_domains = sorted({w["domain"] for w in websites} | set(hotlink_allowed))
