@@ -168,7 +168,10 @@ def _emit_terraform_aws(ir: SemanticIR) -> str:
             replicas = int(node.attributes.get("instances", 1) or 1)
             cap = node.attributes.get("capacity") if isinstance(node.attributes.get("capacity"), dict) else {}
             cpu_units = int(float(cap.get("cpu", 1)) * 1024)
-            mem_mb = int(cap.get("memory_mb", 512))
+            # Enforce valid AWS Fargate CPU/memory combinations (1024 CPU requires >= 2048 MiB)
+            min_mem_by_cpu = {256: 512, 512: 1024, 1024: 2048, 2048: 4096, 4096: 8192}
+            valid_cpu = min(min_mem_by_cpu.keys(), key=lambda c: abs(c - cpu_units))
+            mem_mb = max(int(cap.get("memory_mb", 2048)), min_mem_by_cpu[valid_cpu])
             blocks.extend([
                 f'resource "aws_ecs_cluster" "{tid}_cluster" {{',
                 f'  name = "{ir.name}-{tid}"',
@@ -179,7 +182,7 @@ def _emit_terraform_aws(ir: SemanticIR) -> str:
                 f'  family                   = "{ir.name}-{tid}"',
                 '  network_mode             = "awsvpc"',
                 '  requires_compatibilities = ["FARGATE"]',
-                f'  cpu                      = "{cpu_units}"',
+                f'  cpu                      = "{valid_cpu}"',
                 f'  memory                   = "{mem_mb}"',
                 '  container_definitions = jsonencode([{',
                 f'    name      = "{tid}"',
@@ -195,6 +198,10 @@ def _emit_terraform_aws(ir: SemanticIR) -> str:
                 f'  task_definition = aws_ecs_task_definition.{tid}_task.arn',
                 f'  desired_count   = {replicas}',
                 '  launch_type     = "FARGATE"',
+                '  network_configuration {',
+                '    subnets          = var.public_subnet_ids',
+                '    assign_public_ip = true',
+                '  }',
                 '}',
                 '',
             ])

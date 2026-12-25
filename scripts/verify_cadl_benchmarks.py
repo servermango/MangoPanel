@@ -50,6 +50,52 @@ architecture static_edge {
 }
 
 
+def _snapshot_normalized_state(conn):
+    """Extract normalized field values and foreign-key relationships for strict equality comparison."""
+    plans = [
+        (r["name"], r["cpu_limit"], r["memory_mb"], r["storage_mb"], r["inode_limit"], r["max_websites"])
+        for r in conn.execute("SELECT name, cpu_limit, memory_mb, storage_mb, inode_limit, max_websites FROM plans ORDER BY name").fetchall()
+    ]
+    accounts = [
+        (r["username"], r["plan_name"], r["status"], r["php_workers_mode"])
+        for r in conn.execute(
+            "SELECT ha.username, p.name AS plan_name, ha.status, ha.php_workers_mode FROM hosting_accounts ha JOIN plans p ON p.id = ha.plan_id ORDER BY ha.username"
+        ).fetchall()
+    ]
+    websites = [
+        (r["domain"], r["username"], r["php_version"], r["ssl_status"], r["status"])
+        for r in conn.execute(
+            "SELECT w.domain, ha.username, w.php_version, w.ssl_status, w.status FROM websites w JOIN hosting_accounts ha ON ha.id = w.account_id ORDER BY w.domain"
+        ).fetchall()
+    ]
+    databases = [
+        (r["name"], r["username"])
+        for r in conn.execute(
+            "SELECT d.name, ha.username FROM databases d JOIN hosting_accounts ha ON ha.id = d.account_id ORDER BY d.name"
+        ).fetchall()
+    ]
+    mailboxes = [
+        (r["email"], r["username"], r["quota_mb"])
+        for r in conn.execute(
+            "SELECT m.email, ha.username, m.quota_mb FROM mailboxes m JOIN hosting_accounts ha ON ha.id = m.account_id ORDER BY m.email"
+        ).fetchall()
+    ]
+    cron_jobs = [
+        (r["username"], r["schedule"], r["command"], r["status"])
+        for r in conn.execute(
+            "SELECT ha.username, c.schedule, c.command, c.status FROM cron_jobs c JOIN hosting_accounts ha ON ha.id = c.account_id ORDER BY c.command"
+        ).fetchall()
+    ]
+    return {
+        "plans": plans,
+        "hosting_accounts": accounts,
+        "websites": websites,
+        "databases": databases,
+        "mailboxes": mailboxes,
+        "cron_jobs": cron_jobs,
+    }
+
+
 def verify_fresh_round_trip():
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -60,10 +106,7 @@ def verify_fresh_round_trip():
         seed_dev_data(src_db, tmp_path / "src_accounts")
         with connect(src_db) as sconn:
             ucadl_text = export_mangopanel_to_ucadl(sconn, architecture_name="sanitized_fixture")
-            src_counts = {
-                tbl: sconn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"]
-                for tbl in ("plans", "hosting_accounts", "websites", "databases", "mailboxes", "cron_jobs")
-            }
+            src_state = _snapshot_normalized_state(sconn)
 
         # 2. Initialize brand-new empty DB (only base user + node required as FK roots)
         init_db(fresh_db)
@@ -79,30 +122,22 @@ def verify_fresh_round_trip():
             # First import
             res1 = migrate_ucadl_to_mangopanel(fconn, ucadl_text, dry_run=False)
             assert res1["applied"] and not res1["errors"], f"First import failed: {res1['errors']}"
-
-            fresh_counts_1 = {
-                tbl: fconn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"]
-                for tbl in ("plans", "hosting_accounts", "websites", "databases", "mailboxes", "cron_jobs")
-            }
+            fresh_state_1 = _snapshot_normalized_state(fconn)
 
             # Second import (idempotence check)
             res2 = migrate_ucadl_to_mangopanel(fconn, ucadl_text, dry_run=False)
             assert res2["applied"] and not res2["errors"], f"Repeat import failed: {res2['errors']}"
+            fresh_state_2 = _snapshot_normalized_state(fconn)
 
-            fresh_counts_2 = {
-                tbl: fconn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"]
-                for tbl in ("plans", "hosting_accounts", "websites", "databases", "mailboxes", "cron_jobs")
-            }
-
-        assert src_counts == fresh_counts_1, f"Mismatch after import: {src_counts} != {fresh_counts_1}"
-        assert fresh_counts_1 == fresh_counts_2, f"Not idempotent: {fresh_counts_1} != {fresh_counts_2}"
+        assert src_state == fresh_state_1, f"Field/FK mismatch after import:\n{src_state}\nvs\n{fresh_state_1}"
+        assert fresh_state_1 == fresh_state_2, f"Not idempotent:\n{fresh_state_1}\nvs\n{fresh_state_2}"
         return {
-            "source_counts": src_counts,
-            "fresh_counts_after_import": fresh_counts_1,
-            "fresh_counts_after_repeat": fresh_counts_2,
+            "field_and_fk_equality_import_1": True,
+            "field_and_fk_equality_repeat_2": True,
+            "record_counts": {k: len(v) for k, v in fresh_state_2.items()},
+            "normalized_state": fresh_state_2,
             "import_actions": len(res1["actions"]),
             "repeat_actions": len(res2["actions"]),
-            "idempotent": True,
         }
 
 
