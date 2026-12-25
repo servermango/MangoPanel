@@ -13,6 +13,7 @@ from mangopanel.cadl import (
     UCADLSyntaxError,
     build_semantic_ir,
     compile_ucadl,
+    detect_drift,
     export_mangopanel_to_ucadl,
     migrate_ucadl_to_mangopanel,
     parse_ucadl,
@@ -157,10 +158,30 @@ class UCADLUnitTests(unittest.TestCase):
         self.assertIn('memory                   = "2048"', tf)
         self.assertIn("network_configuration {", tf)
         self.assertIn('variable "public_subnet_ids"', tf)
+        self.assertIn("aws_efs_file_system", tf)
+        self.assertIn("aws_iam_role", tf)
+        self.assertIn("aws_db_subnet_group", tf)
+
+        dc = compile_ucadl(SAMPLE_UCADL, target="docker_compose")["artifact"]
+        self.assertIn("thesis_disk:/var/www/thesis-demo.example.com/public_html", dc)
+        self.assertIn("MARIADB_DATABASE: thesis_app_db", dc)
 
         k8s = compile_ucadl(SAMPLE_UCADL, target="kubernetes")["artifact"]
         self.assertIn("kind: StatefulSet", k8s)
         self.assertIn("kind: ResourceQuota", k8s)
+        self.assertIn("volumeClaimTemplates:", k8s)
+        self.assertIn("claimName: thesis-disk-pvc", k8s)
+        self.assertIn('value: "thesis-demo.example.com"', k8s)
+
+    def test_strict_references_and_storage_kind_differentiation(self):
+        unresolved_src = 'architecture x { site s { domain: "a.test", account: missing_acct } }'
+        with self.assertRaises(ValueError):
+            compile_ucadl(unresolved_src, target="terraform_aws", strict_references=True)
+
+        obj_src = 'architecture s { storage bucket { kind: object, capacity_mb: 1024 } }'
+        fs_src = 'architecture s { storage disk { kind: filesystem, capacity_mb: 1024 } }'
+        self.assertEqual(compile_ucadl(obj_src, target="terraform_aws")["evaluation"]["counts_by_fidelity"]["EXACT"], 1)
+        self.assertEqual(compile_ucadl(fs_src, target="terraform_aws")["evaluation"]["counts_by_fidelity"]["PARTIAL"], 1)
 
     def test_downstream_validators(self):
         dv = validate_downstream_artifacts()
@@ -181,6 +202,7 @@ class UCADLUnitTests(unittest.TestCase):
         self.assertEqual(rt["record_counts"]["databases"], 4)
         self.assertEqual(rt["record_counts"]["mailboxes"], 5)
         self.assertEqual(rt["record_counts"]["cron_jobs"], 4)
+        self.assertEqual(rt["repeat_summary"].get("noop_exists"), 30)
 
     def test_export_and_migrate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -213,9 +235,14 @@ class UCADLUnitTests(unittest.TestCase):
                 reparsed = compile_ucadl(exported, target="mangopanel")
                 self.assertGreater(reparsed["ir"]["node_count"], 5)
 
-                reapply = migrate_ucadl_to_mangopanel(conn, SAMPLE_UCADL, dry_run=False)
-                self.assertTrue(reapply["applied"])
+                reapply = migrate_ucadl_to_mangopanel(conn, exported, dry_run=True)
                 self.assertEqual(reapply["errors"], [])
+                self.assertEqual(reapply["action_summary"].get("create", 0), 0)
+                self.assertEqual(reapply["action_summary"].get("update", 0), 0)
+                self.assertGreaterEqual(reapply["action_summary"].get("noop_exists", 0), 10)
+                drift = detect_drift(conn, SAMPLE_UCADL)
+                self.assertEqual(drift["missing_in_db_domains"], [])
+                self.assertIn("example.mango.test", drift["unmanaged_in_db_domains"])
                 self.assertEqual(
                     conn.execute("SELECT COUNT(*) AS c FROM websites WHERE domain = ?", ("thesis-demo.example.com",)).fetchone()["c"],
                     1,

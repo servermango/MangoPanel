@@ -180,7 +180,9 @@ def verify_fresh_round_trip(multitenant: bool = True):
             "record_counts": {k: len(v) for k, v in fresh_state_2.items()},
             "ucadl_lines": len(ucadl_text.splitlines()),
             "import_actions": len(res1["actions"]),
+            "import_summary": res1["action_summary"],
             "repeat_actions": len(res2["actions"]),
+            "repeat_summary": res2["action_summary"],
         }
 
 
@@ -225,14 +227,20 @@ def validate_downstream_artifacts():
 def verify_benchmarks_and_ablation():
     results = {}
     ablation = {}
+    footprint = {}
     for bname, src in BENCHMARKS.items():
         results[bname] = {}
         ablation[bname] = {}
+        ucadl_loc = len([ln for ln in src.strip().splitlines() if ln.strip()])
+        footprint[bname] = {"ucadl_loc": ucadl_loc}
         for target in ("mangopanel", "terraform_aws", "docker_compose", "kubernetes"):
             compiled = compile_ucadl(src, target=target)
             ev = compiled["evaluation"]
             counts = ev["counts_by_fidelity"]
             n = ev["total_nodes"]
+            out_loc = len([ln for ln in compiled["artifact"].strip().splitlines() if ln.strip()])
+            footprint[bname][f"{target}_loc"] = out_loc
+            footprint[bname][f"{target}_ratio"] = round(out_loc / max(1, ucadl_loc), 2)
             results[bname][target] = {
                 "nodes": compiled["ir"]["node_count"],
                 "edges": compiled["ir"]["edge_count"],
@@ -245,11 +253,11 @@ def verify_benchmarks_and_ablation():
                 rname: round((sum(counts.get(k, 0) * w for k, w in rubric.items()) / n) * 100.0, 2)
                 for rname, rubric in WEIGHT_RUBRICS.items()
             }
-    return results, ablation
+    return results, ablation, footprint
 
 
 if __name__ == "__main__":
     rt = verify_fresh_round_trip(multitenant=True)
     dv = validate_downstream_artifacts()
-    bm, ab = verify_benchmarks_and_ablation()
-    print(json.dumps({"round_trip_multitenant": rt, "downstream_validation": dv, "benchmarks": bm, "weight_ablation": ab}, indent=2))
+    bm, ab, fp = verify_benchmarks_and_ablation()
+    print(json.dumps({"round_trip_multitenant": rt, "downstream_validation": dv, "benchmarks": bm, "weight_ablation": ab, "authoring_footprint": fp}, indent=2))

@@ -137,6 +137,22 @@ def evaluate_capabilities(ir: SemanticIR, target: str) -> EvaluationReport:
             node.kind,
             ("UNSUPPORTED", "none", f"No mapping defined for '{node.kind}' on target '{target}'."),
         )
+        # Refine storage fidelity by storage kind on Terraform AWS (POSIX filesystem vs S3 object storage)
+        if node.kind == "storage" and target == "terraform_aws":
+            st_kind = str(node.attributes.get("kind", "filesystem")).lower()
+            if st_kind == "object":
+                fidelity = "EXACT"
+                target_res = "aws_s3_bucket"
+                msg = "Object storage maps directly to Amazon S3 bucket."
+            elif st_kind == "block":
+                fidelity = "PARTIAL"
+                target_res = "aws_ebs_volume"
+                msg = "Block storage maps partially to EBS volume (requires EC2 AZ attachment)."
+            else:
+                fidelity = "PARTIAL"
+                target_res = "aws_efs_file_system"
+                msg = "POSIX filesystem quota maps partially to Amazon EFS (inode limits are not enforced identically)."
+
         # Extension blocks matching the target provider can be marked PARTIAL instead of PROVIDER_SPECIFIC
         if node.kind == "extension":
             ext_provider = str(node.attributes.get("provider", node.name)).lower()
