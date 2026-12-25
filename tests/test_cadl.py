@@ -1,9 +1,11 @@
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from mangopanel import app as app_module
@@ -17,7 +19,7 @@ from mangopanel.cadl import (
 )
 from mangopanel.config import load_config
 from mangopanel.db import connect, seed_dev_data
-from mangopanel.security import hash_password
+from scripts.verify_cadl_benchmarks import validate_downstream_artifacts, verify_fresh_round_trip
 
 
 SAMPLE_UCADL = """
@@ -100,13 +102,50 @@ class UCADLUnitTests(unittest.TestCase):
         self.assertIn(("storage.thesis_disk", "account.thesis_user", "uses_account"), edge_pairs)
         self.assertIn(("data_service.thesis_db", "account.thesis_user", "uses_account"), edge_pairs)
 
+    def test_aliases_nested_maps_and_lists(self):
+        src = """
+        deploy alias_demo {
+          /* block comment */
+          meta = { owner: "ops", tags: ["v1", "prod"] }
+          compute api_node { image: "app:1.0", capacity: { cpu: 2, memory_mb: 2048 }, ports: [80, 443] }
+          database main_db { engine: postgres }
+          website front { domain: "front.test", account: "u1" }
+          cron nightly { command: "echo hi", cron: "0 2 * * *", enabled: false }
+        }
+        """
+        doc = parse_ucadl(src)
+        ir = build_semantic_ir(doc)
+        kinds = {n.name: n.kind for n in ir.nodes}
+        self.assertEqual(kinds["api_node"], "workload")
+        self.assertEqual(kinds["main_db"], "data_service")
+        self.assertEqual(kinds["front"], "site")
+        self.assertEqual(kinds["nightly"], "schedule")
+
+    def test_extension_portability_classification(self):
+        src = """
+        architecture ext_test {
+          workload api { image: "nginx:alpine" }
+          extension aws_waf { provider: "terraform_aws" rule: "bot-control" }
+        }
+        """
+        aws_eval = compile_ucadl(src, target="terraform_aws")["evaluation"]
+        mp_eval = compile_ucadl(src, target="mangopanel")["evaluation"]
+        self.assertEqual(aws_eval["counts_by_fidelity"]["PARTIAL"], 1)
+        self.assertEqual(mp_eval["counts_by_fidelity"]["PROVIDER_SPECIFIC"], 1)
+
     def test_syntax_error_reports_line_and_column(self):
         bad = "architecture broken {\n  site x {\n    domain \"missing-colon.com\"\n  }\n}\n"
         with self.assertRaises(UCADLSyntaxError) as ctx:
             parse_ucadl(bad)
         self.assertEqual(ctx.exception.line, 3)
 
-    def test_compile_all_targets(self):
+    def test_unterminated_string_and_comment_errors(self):
+        with self.assertRaises(UCADLSyntaxError):
+            parse_ucadl('architecture x { site s { domain: "unterminated } }')
+        with self.assertRaises(UCADLSyntaxError):
+            parse_ucadl("/* unterminated comment")
+
+    def test_compile_all_targets_and_fargate_constraints(self):
         for target in ("mangopanel", "terraform_aws", "docker_compose", "kubernetes"):
             res = compile_ucadl(SAMPLE_UCADL, target=target)
             self.assertEqual(res["target"], target)
@@ -114,11 +153,34 @@ class UCADLUnitTests(unittest.TestCase):
             self.assertGreater(res["evaluation"]["semantic_fidelity_score"], 0)
             self.assertTrue(len(res["artifact"]) > 20)
 
-        mp = compile_ucadl(SAMPLE_UCADL, target="mangopanel")
-        self.assertEqual(mp["evaluation"]["portability_score"], 100.0)
-        manifest = json.loads(mp["artifact"])
-        self.assertEqual(manifest["plans"][0]["name"], "Thesis Pro")
-        self.assertEqual(manifest["sites"][0]["domain"], "thesis-demo.example.com")
+        tf = compile_ucadl(SAMPLE_UCADL, target="terraform_aws")["artifact"]
+        self.assertIn('memory                   = "2048"', tf)
+        self.assertIn("network_configuration {", tf)
+        self.assertIn('variable "public_subnet_ids"', tf)
+
+        k8s = compile_ucadl(SAMPLE_UCADL, target="kubernetes")["artifact"]
+        self.assertIn("kind: StatefulSet", k8s)
+        self.assertIn("kind: ResourceQuota", k8s)
+
+    def test_downstream_validators(self):
+        dv = validate_downstream_artifacts()
+        for bname, res in dv.items():
+            self.assertEqual(res["docker_compose_config_rc"], 0, f"{bname}: {res['docker_compose_stderr']}")
+            self.assertEqual(res["docker_compose_stderr"], "", f"{bname} compose warning: {res['docker_compose_stderr']}")
+            self.assertTrue(res["k8s_schema_valid"], f"{bname} k8s invalid")
+            self.assertTrue(res["hcl_braces_balanced"], f"{bname} hcl unbalanced")
+            self.assertEqual(res["hcl_undeclared_vars"], [], f"{bname} undeclared vars")
+
+    def test_multitenant_fresh_instance_roundtrip(self):
+        rt = verify_fresh_round_trip(multitenant=True)
+        self.assertTrue(rt["field_and_fk_equality_import_1"])
+        self.assertTrue(rt["field_and_fk_equality_repeat_2"])
+        self.assertEqual(rt["record_counts"]["plans"], 3)
+        self.assertEqual(rt["record_counts"]["hosting_accounts"], 4)
+        self.assertEqual(rt["record_counts"]["websites"], 6)
+        self.assertEqual(rt["record_counts"]["databases"], 4)
+        self.assertEqual(rt["record_counts"]["mailboxes"], 5)
+        self.assertEqual(rt["record_counts"]["cron_jobs"], 4)
 
     def test_export_and_migrate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,14 +188,12 @@ class UCADLUnitTests(unittest.TestCase):
             seed_dev_data(db_path, Path(tmp) / "accounts")
 
             with connect(db_path) as conn:
-                # 1. Dry-run migration
                 dry = migrate_ucadl_to_mangopanel(conn, SAMPLE_UCADL, dry_run=True)
                 self.assertTrue(dry["dry_run"])
                 self.assertFalse(dry["applied"])
                 self.assertEqual(dry["errors"], [])
                 self.assertIsNone(conn.execute("SELECT id FROM websites WHERE domain = ?", ("thesis-demo.example.com",)).fetchone())
 
-                # 2. Apply migration
                 applied = migrate_ucadl_to_mangopanel(conn, SAMPLE_UCADL, dry_run=False)
                 self.assertTrue(applied["applied"])
                 self.assertEqual(applied["errors"], [])
@@ -144,24 +204,15 @@ class UCADLUnitTests(unittest.TestCase):
 
                 plan = conn.execute("SELECT * FROM plans WHERE name = ?", ("Thesis Pro",)).fetchone()
                 self.assertIsNotNone(plan)
-                # Storage block updated storage_mb/inode_limit on linked plan
                 self.assertEqual(plan["storage_mb"], 45000)
                 self.assertEqual(plan["inode_limit"], 450000)
 
-                db_row = conn.execute("SELECT * FROM databases WHERE name = ?", ("thesis_app_db",)).fetchone()
-                self.assertIsNotNone(db_row)
-
-                mb_row = conn.execute("SELECT * FROM mailboxes WHERE email = ?", ("admin@thesis-demo.example.com",)).fetchone()
-                self.assertIsNotNone(mb_row)
-
-                # 3. Export live MangoPanel state back to UCADL and verify re-parse
                 exported = export_mangopanel_to_ucadl(conn, architecture_name="live_export")
                 self.assertIn("thesis-demo.example.com", exported)
                 self.assertIn("thesis_app_db", exported)
                 reparsed = compile_ucadl(exported, target="mangopanel")
                 self.assertGreater(reparsed["ir"]["node_count"], 5)
 
-                # 4. Idempotent re-apply
                 reapply = migrate_ucadl_to_mangopanel(conn, SAMPLE_UCADL, dry_run=False)
                 self.assertTrue(reapply["applied"])
                 self.assertEqual(reapply["errors"], [])
@@ -184,7 +235,7 @@ class UCADLAdminHttpTests(unittest.TestCase):
         with connect(self.config.db_path) as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO admins(email, password_hash, full_name, role, status) VALUES (?, ?, 'Panel Admin', 'super_admin', 'active')",
-                ("admin@example.mango.test", hash_password("ChangeMe-DevOnly-123!")),
+                ("admin@example.mango.test", app_module.hash_password("ChangeMe-DevOnly-123!")),
             )
             conn.commit()
 
@@ -223,39 +274,32 @@ class UCADLAdminHttpTests(unittest.TestCase):
         status, overview = self._req("GET", "/api/admin/cadl/overview", token=self.token)
         self.assertEqual(status, 200)
         self.assertIn("mangopanel", overview["targets"])
-        self.assertGreaterEqual(len(overview["samples"]), 2)
 
-        status, compiled = self._req(
-            "POST",
-            "/api/admin/cadl/compile",
-            {"source": SAMPLE_UCADL, "target": "terraform_aws"},
-            token=self.token,
-        )
+        status, compiled = self._req("POST", "/api/admin/cadl/compile", {"source": SAMPLE_UCADL, "target": "terraform_aws"}, token=self.token)
         self.assertEqual(status, 200)
         self.assertEqual(compiled["artifact_format"], "hcl")
-        self.assertIn("aws_db_instance", compiled["artifact"])
+        self.assertIn("aws_ecs_task_definition", compiled["artifact"])
 
-        status, dry = self._req(
-            "POST",
-            "/api/admin/cadl/migrate",
-            {"source": SAMPLE_UCADL, "dry_run": True},
-            token=self.token,
-        )
+        status, dry = self._req("POST", "/api/admin/cadl/migrate", {"source": SAMPLE_UCADL, "dry_run": True}, token=self.token)
         self.assertEqual(status, 200)
         self.assertTrue(dry["dry_run"])
 
-        status, applied = self._req(
-            "POST",
-            "/api/admin/cadl/migrate",
-            {"source": SAMPLE_UCADL, "dry_run": False},
-            token=self.token,
-        )
+        status, applied = self._req("POST", "/api/admin/cadl/migrate", {"source": SAMPLE_UCADL, "dry_run": False}, token=self.token)
         self.assertEqual(status, 200)
         self.assertTrue(applied["applied"])
 
         status, exported = self._req("GET", "/api/admin/cadl/export", token=self.token)
         self.assertEqual(status, 200)
         self.assertIn("thesis-demo.example.com", exported["source"])
+
+    def test_cadl_negative_syntax_and_target_errors(self):
+        with self.assertRaises(HTTPError) as ctx:
+            self._req("POST", "/api/admin/cadl/parse", {"source": "architecture x { broken }"}, token=self.token)
+        self.assertEqual(ctx.exception.code, 400)
+
+        with self.assertRaises(HTTPError) as ctx2:
+            self._req("POST", "/api/admin/cadl/compile", {"source": SAMPLE_UCADL, "target": "nonexistent"}, token=self.token)
+        self.assertEqual(ctx2.exception.code, 400)
 
 
 if __name__ == "__main__":

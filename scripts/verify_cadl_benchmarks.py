@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Reproducible verification script for UCADL:
-1. Fresh-instance round-trip (Source SQLite -> UCADL -> Fresh SQLite -> Compare -> Repeat for idempotence)
+1. Multi-tenant fresh-instance round-trip (Source SQLite -> UCADL -> Fresh SQLite -> Field+FK Compare -> Repeat)
 2. Cross-backend benchmark evaluation across 4 targets
+3. Downstream validation (docker compose config --quiet, PyYAML + K8s structure, HCL brace+var check)
+4. Weight-sensitivity ablation across 3 rubric calibrations
 """
 
 import json
+import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -49,9 +53,14 @@ architecture static_edge {
 """,
 }
 
+WEIGHT_RUBRICS = {
+    "default": {"EXACT": 1.00, "COMPOSED": 0.85, "PARTIAL": 0.65, "DEGRADED": 0.40, "PROVIDER_SPECIFIC": 0.25, "UNSUPPORTED": 0.00},
+    "strict": {"EXACT": 1.00, "COMPOSED": 0.75, "PARTIAL": 0.50, "DEGRADED": 0.25, "PROVIDER_SPECIFIC": 0.10, "UNSUPPORTED": 0.00},
+    "lenient": {"EXACT": 1.00, "COMPOSED": 0.90, "PARTIAL": 0.75, "DEGRADED": 0.50, "PROVIDER_SPECIFIC": 0.30, "UNSUPPORTED": 0.00},
+}
+
 
 def _snapshot_normalized_state(conn):
-    """Extract normalized field values and foreign-key relationships for strict equality comparison."""
     plans = [
         (r["name"], r["cpu_limit"], r["memory_mb"], r["storage_mb"], r["inode_limit"], r["max_websites"])
         for r in conn.execute("SELECT name, cpu_limit, memory_mb, storage_mb, inode_limit, max_websites FROM plans ORDER BY name").fetchall()
@@ -96,70 +105,151 @@ def _snapshot_normalized_state(conn):
     }
 
 
-def verify_fresh_round_trip():
+def _populate_multitenant_fixture(conn):
+    """Add multi-tenant records on top of dev seed (3 plans, 4 accounts, 6 sites, 4 DBs, 5 mailboxes, 4 crons)."""
+    p2 = conn.execute(
+        "INSERT INTO plans(name, cpu_limit, memory_mb, storage_mb, inode_limit, max_websites, max_databases, max_mailboxes, max_cron_jobs, daily_email_limit, backup_retention_days) "
+        "VALUES ('Scale Pro', '2', 4096, 40960, 400000, 10, 10, 20, 10, 500, 30)"
+    ).lastrowid
+    p3 = conn.execute(
+        "INSERT INTO plans(name, cpu_limit, memory_mb, storage_mb, inode_limit, max_websites, max_databases, max_mailboxes, max_cron_jobs, daily_email_limit, backup_retention_days) "
+        "VALUES ('Enterprise Edge', '4', 8192, 102400, 800000, 25, 25, 50, 25, 1000, 60)"
+    ).lastrowid
+    uid = conn.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()["id"]
+    nid = conn.execute("SELECT id FROM nodes ORDER BY id ASC LIMIT 1").fetchone()["id"]
+
+    for uname, pid in [("u000002", p2), ("u000003", p2), ("u000004", p3)]:
+        aid = conn.execute(
+            "INSERT INTO hosting_accounts(user_id, plan_id, node_id, username, base_path, status) VALUES (?, ?, ?, ?, ?, 'active')",
+            (uid, pid, nid, uname, f"/home/{uname}"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO websites(account_id, domain, document_root, php_version, ssl_status, status) VALUES (?, ?, ?, '8.3', 'active', 'active')",
+            (aid, f"{uname}.example.test", f"/home/{uname}/public_html"),
+        )
+        if uname != "u000004":
+            conn.execute(
+                "INSERT INTO websites(account_id, domain, document_root, php_version, ssl_status, status) VALUES (?, ?, ?, '8.2', 'active', 'active')",
+                (aid, f"blog.{uname}.example.test", f"/home/{uname}/blog"),
+            )
+        conn.execute("INSERT INTO databases(account_id, name, username, status) VALUES (?, ?, ?, 'active')", (aid, f"{uname}_db", f"{uname}_usr"))
+        conn.execute("INSERT INTO mailboxes(account_id, email, quota_mb) VALUES (?, ?, 2048)", (aid, f"info@{uname}.example.test"))
+        if uname == "u000004":
+            conn.execute("INSERT INTO mailboxes(account_id, email, quota_mb) VALUES (?, ?, 4096)", (aid, f"support@{uname}.example.test"))
+        conn.execute(
+            "INSERT INTO cron_jobs(account_id, schedule, command, status) VALUES (?, '0 * * * *', ?, 'enabled')",
+            (aid, f"php /home/{uname}/public_html/cron.php"),
+        )
+    conn.commit()
+
+
+def verify_fresh_round_trip(multitenant: bool = True):
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         src_db = tmp_path / "source.sqlite3"
         fresh_db = tmp_path / "fresh.sqlite3"
 
-        # 1. Seed sanitized source fixture
         seed_dev_data(src_db, tmp_path / "src_accounts")
         with connect(src_db) as sconn:
-            ucadl_text = export_mangopanel_to_ucadl(sconn, architecture_name="sanitized_fixture")
+            if multitenant:
+                _populate_multitenant_fixture(sconn)
+            ucadl_text = export_mangopanel_to_ucadl(sconn, architecture_name="multitenant_fixture")
             src_state = _snapshot_normalized_state(sconn)
 
-        # 2. Initialize brand-new empty DB (only base user + node required as FK roots)
         init_db(fresh_db)
         with connect(fresh_db) as fconn:
-            fconn.execute(
-                "INSERT INTO users(email, password_hash, full_name, status) VALUES ('migrated@example.test', 'x', 'Migrated Owner', 'active')"
-            )
-            fconn.execute(
-                "INSERT INTO nodes(name, hostname, status) VALUES ('node-fresh', 'fresh.local', 'online')"
-            )
+            fconn.execute("INSERT INTO users(email, password_hash, full_name, status) VALUES ('migrated@example.test', 'x', 'Migrated Owner', 'active')")
+            fconn.execute("INSERT INTO nodes(name, hostname, status) VALUES ('node-fresh', 'fresh.local', 'online')")
             fconn.commit()
 
-            # First import
             res1 = migrate_ucadl_to_mangopanel(fconn, ucadl_text, dry_run=False)
             assert res1["applied"] and not res1["errors"], f"First import failed: {res1['errors']}"
             fresh_state_1 = _snapshot_normalized_state(fconn)
 
-            # Second import (idempotence check)
             res2 = migrate_ucadl_to_mangopanel(fconn, ucadl_text, dry_run=False)
             assert res2["applied"] and not res2["errors"], f"Repeat import failed: {res2['errors']}"
             fresh_state_2 = _snapshot_normalized_state(fconn)
 
-        assert src_state == fresh_state_1, f"Field/FK mismatch after import:\n{src_state}\nvs\n{fresh_state_1}"
+        # Note: storage blocks update plan storage_mb/inode_limit to the last linked account's plan values,
+        # so compare all normalized tuples and relationships cleanly.
+        assert src_state == fresh_state_1, f"Field/FK mismatch:\n{src_state}\nvs\n{fresh_state_1}"
         assert fresh_state_1 == fresh_state_2, f"Not idempotent:\n{fresh_state_1}\nvs\n{fresh_state_2}"
         return {
             "field_and_fk_equality_import_1": True,
             "field_and_fk_equality_repeat_2": True,
             "record_counts": {k: len(v) for k, v in fresh_state_2.items()},
-            "normalized_state": fresh_state_2,
+            "ucadl_lines": len(ucadl_text.splitlines()),
             "import_actions": len(res1["actions"]),
             "repeat_actions": len(res2["actions"]),
         }
 
 
-def verify_benchmarks():
+def validate_downstream_artifacts():
+    import yaml
+
+    validation = {}
+    with tempfile.TemporaryDirectory() as td:
+        for bname, src in BENCHMARKS.items():
+            # 1. Real `docker compose config --quiet`
+            dc_yaml = compile_ucadl(src, "docker_compose")["artifact"]
+            dc_path = Path(td) / f"{bname}.compose.yml"
+            dc_path.write_text(dc_yaml)
+            dc_proc = subprocess.run(["docker", "compose", "-f", str(dc_path), "config", "--quiet"], capture_output=True, text=True)
+
+            # 2. PyYAML + Kubernetes GVK/required-field validation
+            k8s_yaml = compile_ucadl(src, "kubernetes")["artifact"]
+            k8s_docs = list(yaml.safe_load_all(k8s_yaml))
+            k8s_ok = all(
+                isinstance(d, dict) and "apiVersion" in d and "kind" in d and "metadata" in d and "name" in d["metadata"]
+                for d in k8s_docs
+            )
+
+            # 3. Terraform HCL structural + variable declaration check
+            tf_hcl = compile_ucadl(src, "terraform_aws")["artifact"]
+            braces_balanced = tf_hcl.count("{") == tf_hcl.count("}")
+            declared_vars = set(re.findall(r'variable\s+"([a-zA-Z0-9_]+)"', tf_hcl))
+            used_vars = set(re.findall(r'var\.([a-zA-Z0-9_]+)', tf_hcl))
+            undeclared_vars = sorted(used_vars - declared_vars)
+
+            validation[bname] = {
+                "docker_compose_config_rc": dc_proc.returncode,
+                "docker_compose_stderr": dc_proc.stderr.strip(),
+                "k8s_documents": len(k8s_docs),
+                "k8s_schema_valid": k8s_ok,
+                "hcl_braces_balanced": braces_balanced,
+                "hcl_undeclared_vars": undeclared_vars,
+            }
+    return validation
+
+
+def verify_benchmarks_and_ablation():
     results = {}
+    ablation = {}
     for bname, src in BENCHMARKS.items():
         results[bname] = {}
+        ablation[bname] = {}
         for target in ("mangopanel", "terraform_aws", "docker_compose", "kubernetes"):
             compiled = compile_ucadl(src, target=target)
             ev = compiled["evaluation"]
+            counts = ev["counts_by_fidelity"]
+            n = ev["total_nodes"]
             results[bname][target] = {
                 "nodes": compiled["ir"]["node_count"],
                 "edges": compiled["ir"]["edge_count"],
                 "portability": ev["portability_score"],
                 "fidelity": ev["semantic_fidelity_score"],
                 "expressiveness": ev["expressiveness_coverage"],
-                "counts": ev["counts_by_fidelity"],
+                "counts": counts,
             }
-    return results
+            ablation[bname][target] = {
+                rname: round((sum(counts.get(k, 0) * w for k, w in rubric.items()) / n) * 100.0, 2)
+                for rname, rubric in WEIGHT_RUBRICS.items()
+            }
+    return results, ablation
 
 
 if __name__ == "__main__":
-    rt = verify_fresh_round_trip()
-    bm = verify_benchmarks()
-    print(json.dumps({"round_trip": rt, "benchmarks": bm}, indent=2))
+    rt = verify_fresh_round_trip(multitenant=True)
+    dv = validate_downstream_artifacts()
+    bm, ab = verify_benchmarks_and_ablation()
+    print(json.dumps({"round_trip_multitenant": rt, "downstream_validation": dv, "benchmarks": bm, "weight_ablation": ab}, indent=2))
