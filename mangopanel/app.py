@@ -48,6 +48,15 @@ from .agent import (
     update_server_ip,
     validate_cron_schedule,
 )
+from .cadl import (
+    SUPPORTED_TARGETS,
+    UCADLSyntaxError,
+    build_semantic_ir,
+    compile_ucadl,
+    export_mangopanel_to_ucadl,
+    migrate_ucadl_to_mangopanel,
+    parse_ucadl,
+)
 from .config import FILEBROWSER_CUSTOM_JS, load_config
 from .mail import build_mail_message_bytes, dkim_dns_value, ensure_mailbox_storage, generate_dkim_material, mailbox_storage_inode_count, mailbox_storage_path, mailbox_storage_size_bytes, mail_auth_health, move_mailbox_storage, recommended_dmarc_record, recommended_spf_record, remove_mailbox_storage, sanitize_mailbox_component, split_mailbox_address
 from .db import (
@@ -5099,15 +5108,23 @@ class MangoHandler(BaseHTTPRequestHandler):
                 artifact_path = Path(backup["artifact_path"] or "")
                 if not artifact_path.exists() or not artifact_path.is_file():
                     raise ApiError(HTTPStatus.NOT_FOUND, "backup_artifact_missing")
-                data = artifact_path.read_bytes()
+                file_size = artifact_path.stat().st_size
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(file_size))
                 self.send_header("Content-Disposition", f'attachment; filename="{artifact_path.name}"')
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(data)
-                self.record_access_log(HTTPStatus.OK, len(data))
+                try:
+                    with artifact_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(1048576)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.record_access_log(HTTPStatus.OK, file_size)
                 return
             if path == "/api/client/restores" and method == "GET":
                 require_account(account)
@@ -7291,6 +7308,160 @@ class MangoHandler(BaseHTTPRequestHandler):
                 cur = conn.execute("INSERT INTO system_backup_runs(kind, status) VALUES (?, 'queued')", ("+".join(kinds),))
                 job_id = enqueue_agent_job(conn, "system_backup", "system_backup", cur.lastrowid, {"kinds": kinds})
                 return self.json_response({"run_id": cur.lastrowid, "job_id": job_id, "status": "queued"}, HTTPStatus.CREATED)
+            if path == "/api/admin/cadl/overview" and method == "GET":
+                samples = [
+                    {
+                        "id": "mangopanel_hosting_stack",
+                        "label": "MangoPanel Hosting Stack (Plan + Account + Storage + Site + DB + Cron)",
+                        "source": (
+                            "architecture acme_hosting {\n"
+                            "  requirement prod_sla {\n"
+                            "    availability: \"99.9%\"\n"
+                            "    max_latency_ms: 200\n"
+                            "    cost_class: balanced\n"
+                            "  }\n\n"
+                            "  plan business_cloud {\n"
+                            "    name: \"Business Cloud\"\n"
+                            "    cpu_limit: \"2\"\n"
+                            "    memory_mb: 4096\n"
+                            "    storage_mb: 51200\n"
+                            "    inode_limit: 500000\n"
+                            "    max_websites: 10\n"
+                            "    max_databases: 10\n"
+                            "    max_mailboxes: 20\n"
+                            "    backup_retention_days: 30\n"
+                            "    backup_schedule: \"daily\"\n"
+                            "    server_location: \"Asia (India)\"\n"
+                            "  }\n\n"
+                            "  account acme_acct {\n"
+                            "    username: \"acme01\"\n"
+                            "    plan: business_cloud\n"
+                            "    status: \"active\"\n"
+                            "  }\n\n"
+                            "  storage acme_disk {\n"
+                            "    kind: filesystem\n"
+                            "    account: acme_acct\n"
+                            "    capacity_mb: 51200\n"
+                            "    inodes: 500000\n"
+                            "    backup_schedule: \"daily\"\n"
+                            "  }\n\n"
+                            "  site acme_web {\n"
+                            "    domain: \"acme.example.com\"\n"
+                            "    account: acme_acct\n"
+                            "    php_version: \"8.3\"\n"
+                            "    ssl_status: \"active\"\n"
+                            "    status: \"active\"\n"
+                            "  }\n\n"
+                            "  data_service acme_db {\n"
+                            "    kind: relational_database\n"
+                            "    engine: \"mariadb\"\n"
+                            "    account: acme_acct\n"
+                            "    db_name: \"acme_prod\"\n"
+                            "  }\n\n"
+                            "  schedule acme_cron {\n"
+                            "    account: acme_acct\n"
+                            "    command: \"php /var/www/acme.example.com/public_html/artisan schedule:run\"\n"
+                            "    cron: \"0 * * * *\"\n"
+                            "    enabled: true\n"
+                            "  }\n"
+                            "}\n"
+                        ),
+                    },
+                    {
+                        "id": "portable_web_app",
+                        "label": "Vendor-Neutral Portable Web App (Network + Workload + DB + Endpoint)",
+                        "source": (
+                            "deploy portable_web_app {\n"
+                            "  requirement production_slo {\n"
+                            "    availability: \"99.9%\"\n"
+                            "    max_latency_ms: 250\n"
+                            "    cost_class: balanced\n"
+                            "  }\n\n"
+                            "  network private_net {\n"
+                            "    exposure: private\n"
+                            "  }\n\n"
+                            "  workload api {\n"
+                            "    runtime: container\n"
+                            "    image: \"app:latest\"\n"
+                            "    capacity: { cpu: 2, memory_mb: 4096 }\n"
+                            "    instances: 3\n"
+                            "    network: private_net\n"
+                            "  }\n\n"
+                            "  storage media {\n"
+                            "    kind: object\n"
+                            "    capacity_mb: 20480\n"
+                            "    public_read: false\n"
+                            "  }\n\n"
+                            "  data_service app_db {\n"
+                            "    kind: relational_database\n"
+                            "    engine: postgres\n"
+                            "    mode: managed\n"
+                            "    network: private_net\n"
+                            "  }\n\n"
+                            "  endpoint public_api {\n"
+                            "    target: api\n"
+                            "    protocol: https\n"
+                            "    exposure: public\n"
+                            "  }\n"
+                            "}\n"
+                        ),
+                    },
+                ]
+                return self.json_response({"targets": list(SUPPORTED_TARGETS), "samples": samples})
+
+            if path == "/api/admin/cadl/parse" and method == "POST":
+                body = self.read_json()
+                source = str(body.get("source") or "")
+                try:
+                    ast = parse_ucadl(source)
+                    ir = build_semantic_ir(ast)
+                    return self.json_response({"ast": ast.to_dict(), "ir": ir.to_dict()})
+                except UCADLSyntaxError as exc:
+                    return self.json_response({"error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
+
+            if path == "/api/admin/cadl/compile" and method == "POST":
+                body = self.read_json()
+                source = str(body.get("source") or "")
+                target = str(body.get("target") or "mangopanel").strip()
+                try:
+                    result = compile_ucadl(source, target=target)
+                    return self.json_response(result)
+                except UCADLSyntaxError as exc:
+                    return self.json_response({"error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
+                except ValueError as exc:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(exc))
+
+            if path == "/api/admin/cadl/export" and method == "GET":
+                arch_name = str(query.get("name", ["mangopanel_live"])[0] or "mangopanel_live")
+                source = export_mangopanel_to_ucadl(conn, architecture_name=arch_name)
+                compiled = compile_ucadl(source, target="mangopanel")
+                return self.json_response({
+                    "source": source,
+                    "ir": compiled["ir"],
+                    "evaluation": compiled["evaluation"],
+                })
+
+            if path == "/api/admin/cadl/migrate" and method == "POST":
+                require_admin_permission(actor, "system.manage")
+                body = self.read_json()
+                source = str(body.get("source") or "")
+                dry_run = bool(body.get("dry_run", True))
+                try:
+                    result = migrate_ucadl_to_mangopanel(conn, source, dry_run=dry_run)
+                except UCADLSyntaxError as exc:
+                    return self.json_response({"error": exc.to_dict()}, HTTPStatus.BAD_REQUEST)
+                if not dry_run and result.get("applied"):
+                    log_audit(
+                        conn,
+                        "admin",
+                        actor["id"],
+                        "cadl_migrate_apply",
+                        "system",
+                        0,
+                        metadata={"actions_count": len(result.get("actions", []))},
+                    )
+                return self.json_response(result)
+
             if path == "/api/admin/configuration" and method == "GET":
                 return self.json_response({"configuration": {
                     "backup_time": get_system_setting(conn, "backup_time", "02:00"),

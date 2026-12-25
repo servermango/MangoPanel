@@ -405,7 +405,7 @@
           <div v-for="section in sidebarSections" :key="section.label" class="nav-section">
             <span class="nav-group">{{ section.label }}</span>
             <button v-for="item in section.items" :key="item.target" :class="{ active: activePage === item.target }" @click="goTo(item.target)">
-              <span class="nav-item-icon">{{ {overview:'⊞',clients:'👥',plans:'📋',storage:'💾',networking:'🔌',cpu:'🖥',dns:'🌐','dns-domains':'🗺',registrars:'🔗',admins:'🛡',security:'🔒','audit-logs':'🧾',status:'📢',system:'⚙','default-page':'📄'}[item.target] || '•' }}</span>
+              <span class="nav-item-icon">{{ {overview:'⊞',clients:'👥',plans:'📋',storage:'💾',networking:'🔌',cpu:'🖥',dns:'🌐','dns-domains':'🗺',registrars:'🔗',admins:'🛡',security:'🔒','audit-logs':'🧾',status:'📢',system:'⚙','default-page':'📄',cadl:'🧬'}[item.target] || '•' }}</span>
               <span>{{ item.label }}</span>
             </button>
           </div>
@@ -421,7 +421,7 @@
         <header v-if="token" class="topbar">
           <div class="topbar-context">
             <div class="topbar-page-icon admin-page-glyph">
-              {{ {overview:'⊞',clients:'👥',plans:'📋',storage:'💾',networking:'🔌',cpu:'🖥',dns:'🌐','dns-domains':'🗺',registrars:'🔗',admins:'🛡',security:'🔒','audit-logs':'🧾',status:'📢',system:'⚙','default-page':'📄'}[activePage] || activeMenuItem.label.slice(0, 1) }}
+              {{ {overview:'⊞',clients:'👥',plans:'📋',storage:'💾',networking:'🔌',cpu:'🖥',dns:'🌐','dns-domains':'🗺',registrars:'🔗',admins:'🛡',security:'🔒','audit-logs':'🧾',status:'📢',system:'⚙','default-page':'📄',cadl:'🧬'}[activePage] || activeMenuItem.label.slice(0, 1) }}
             </div>
             <div class="topbar-page-meta">
               <span class="topbar-page-title-row">
@@ -3389,6 +3389,136 @@
                     </div>
                   </div>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- UCADL Cloud DSL & Semantic Migration Studio -->
+          <section v-if="activePage === 'cadl'" class="panel">
+            <div class="section-head">
+              <div>
+                <h2>Cloud Architecture Definition Language (UCADL) &amp; Migration</h2>
+                <p>Define plans, accounts, storage quotas, sites, databases, and cron schedules in vendor-neutral UCADL, compile to IaC backends, or migrate live into MangoPanel.</p>
+              </div>
+              <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+                <button type="button" class="secondary-button" @click="exportLiveToCadl()">Export Live MangoPanel to UCADL</button>
+                <a href="/docs#ucadl" target="_blank" class="secondary-button" style="text-decoration:none;">UCADL Docs</a>
+              </div>
+            </div>
+
+            <div class="config-grid" style="margin-bottom:1rem;">
+              <div class="config-field">
+                <label>Load Template</label>
+                <div style="display:flex; gap:0.5rem;">
+                  <select v-model="cadlSelectedSample">
+                    <option v-for="s in cadlSamples" :key="s.id" :value="s.id">{{ s.label }}</option>
+                  </select>
+                  <button type="button" class="secondary-button" @click="loadCadlSample()">Load</button>
+                </div>
+              </div>
+              <div class="config-field">
+                <label>Target Backend</label>
+                <select v-model="cadlTarget">
+                  <option v-for="t in cadlTargets" :key="t" :value="t">{{ t }}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="config-field" style="margin-bottom:1rem;">
+              <label>UCADL Specification</label>
+              <textarea v-model="cadlSource" rows="16" spellcheck="false" style="width:100%; font-family:monospace; font-size:13px; padding:0.75rem; border-radius:8px; border:1px solid var(--line); background:var(--bg-soft, #0f172a); color:inherit;"></textarea>
+            </div>
+
+            <div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-bottom:1rem;">
+              <button type="button" class="primary-button" :disabled="cadlCompiling" @click="compileCadl()">
+                {{ cadlCompiling ? 'Compiling...' : 'Compile & Analyze Portability' }}
+              </button>
+              <button type="button" class="secondary-button" :disabled="cadlMigrating" @click="migrateCadl(true)">
+                {{ cadlMigrating ? 'Simulating...' : 'Dry-Run MangoPanel Migration' }}
+              </button>
+              <button type="button" class="primary-button" :disabled="cadlMigrating" @click="migrateCadl(false)">
+                Apply Migration to MangoPanel
+              </button>
+            </div>
+
+            <div v-if="cadlError" class="alert-banner" style="padding:0.75rem 1rem; border-radius:8px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.4); margin-bottom:1rem;">
+              <strong>Error:</strong> {{ cadlError }}
+            </div>
+
+            <div v-if="cadlCompileResult && cadlCompileResult.evaluation" style="margin-bottom:1.25rem;">
+              <h3>Portability &amp; Semantic Fidelity Evaluation ({{ cadlCompileResult.target }})</h3>
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:0.75rem; margin:0.75rem 0;">
+                <div class="panel" style="padding:0.75rem;">
+                  <small>Portability Score</small>
+                  <div style="font-size:1.5rem; font-weight:700;">{{ cadlCompileResult.evaluation.portability_score }}%</div>
+                </div>
+                <div class="panel" style="padding:0.75rem;">
+                  <small>Semantic Fidelity</small>
+                  <div style="font-size:1.5rem; font-weight:700;">{{ cadlCompileResult.evaluation.semantic_fidelity_score }}%</div>
+                </div>
+                <div class="panel" style="padding:0.75rem;">
+                  <small>Expressiveness</small>
+                  <div style="font-size:1.5rem; font-weight:700;">{{ cadlCompileResult.evaluation.expressiveness_coverage }}%</div>
+                </div>
+                <div class="panel" style="padding:0.75rem;">
+                  <small>IR Nodes / Edges</small>
+                  <div style="font-size:1.5rem; font-weight:700;">{{ cadlCompileResult.ir.node_count }} / {{ cadlCompileResult.ir.edge_count }}</div>
+                </div>
+              </div>
+
+              <div class="table-wrap" v-if="cadlCompileResult.evaluation.diagnostics.length">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>IR Node</th>
+                      <th>Kind</th>
+                      <th>Fidelity</th>
+                      <th>Target Resource</th>
+                      <th>Explanation</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="d in cadlCompileResult.evaluation.diagnostics" :key="d.node_id">
+                      <td><code>{{ d.node_id }}</code></td>
+                      <td>{{ d.kind }}</td>
+                      <td><strong>{{ d.fidelity }}</strong> ({{ Math.round(d.weight * 100) }}%)</td>
+                      <td><code>{{ d.target_resource }}</code></td>
+                      <td>{{ d.message }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div v-if="cadlCompileResult.artifact" style="margin-top:1rem;">
+                <h4>Generated {{ cadlCompileResult.target }} Output ({{ cadlCompileResult.artifact_format }})</h4>
+                <pre style="max-height:360px; overflow:auto; padding:0.75rem; border-radius:8px; border:1px solid var(--line); font-size:12px;">{{ cadlCompileResult.artifact }}</pre>
+              </div>
+            </div>
+
+            <div v-if="cadlMigrateResult" style="margin-top:1rem;">
+              <h3>MangoPanel Migration Plan ({{ cadlMigrateResult.dry_run ? 'Dry-Run Preview' : 'Applied' }})</h3>
+              <div v-if="cadlMigrateResult.errors && cadlMigrateResult.errors.length" style="color:#ef4444; margin-bottom:0.5rem;">
+                <div v-for="err in cadlMigrateResult.errors" :key="err">{{ err }}</div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Kind</th>
+                      <th>Name</th>
+                      <th>Action</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(act, idx) in cadlMigrateResult.actions" :key="idx">
+                      <td>{{ act.kind }}</td>
+                      <td><strong>{{ act.name }}</strong></td>
+                      <td><code>{{ act.action }}</code></td>
+                      <td><code>{{ JSON.stringify(act) }}</code></td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </section>

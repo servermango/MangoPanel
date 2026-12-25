@@ -1,7 +1,7 @@
 const { createApp } = Vue;
 const IS_RESELLER = Boolean(window.IS_RESELLER_PANEL);
 const ADMIN_ROUTE_PREFIX = IS_RESELLER ? "/reseller" : "/admin";
-const ADMIN_PAGE_TARGETS = new Set(["overview", "clients", "plans", "reseller-plans", "reseller-users", "traffic", "storage", "networking", "cpu", "ram", "dns", "registrars", "dns-domains", "configuration", "system-backup", "system", "admins", "api-tokens", "status", "security", "audit-logs", "default-page"]);
+const ADMIN_PAGE_TARGETS = new Set(["overview", "clients", "plans", "reseller-plans", "reseller-users", "traffic", "storage", "networking", "cpu", "ram", "dns", "registrars", "dns-domains", "configuration", "system-backup", "cadl", "system", "admins", "api-tokens", "status", "security", "audit-logs", "default-page"]);
 
 function adminPageFromLocation() {
   let hash = window.location.hash.replace(/^#/, "");
@@ -263,6 +263,16 @@ createApp({
       adminComponents: [],
       updateIncidentForm: {},
       loadingStatus: false,
+      cadlTargets: ["mangopanel", "terraform_aws", "docker_compose", "kubernetes"],
+      cadlSamples: [],
+      cadlSelectedSample: "",
+      cadlTarget: "mangopanel",
+      cadlSource: "",
+      cadlCompiling: false,
+      cadlMigrating: false,
+      cadlCompileResult: null,
+      cadlMigrateResult: null,
+      cadlError: "",
       newAccount: {
         user_id: "",
         plan_id: "",
@@ -491,6 +501,7 @@ createApp({
             { label: "Security Checklist", target: "security", description: "Server security audit, SSH hardening, firewall, SSL, and WAF status." },
             { label: "Audit Logs", target: "audit-logs", description: "Browse paginated administrative and security events." },
             { label: "Stack & Jobs", target: "system", description: "Generated stacks, agent runs, recent jobs, and events." },
+            { label: "Cloud DSL & Migration", target: "cadl", description: "Define plans, sites, storage, and databases in UCADL, compile to IaC backends, and run semantic migrations." },
             { label: "Admins", target: "admins", description: "Admin users, TOTP secrets, nodes, and PHP availability." },
             { label: "API Tokens", target: "api-tokens", description: "Manage Admin API keys and granular permissions." },
             { label: "Status", target: "status", description: "Publish incidents and review public component status." },
@@ -1348,6 +1359,80 @@ createApp({
       this.systemBackupRunning = true;
       try { const result = await this.api("/api/admin/system-backup/run", { method: "POST", body: JSON.stringify({ kind }) }); this.message = `Backup queued (job #${result.job_id})`; } catch (error) { this.message = error.message; } finally { this.systemBackupRunning = false; }
     },
+    async loadCadlOverview() {
+      this.cadlError = "";
+      try {
+        const res = await this.api("/api/admin/cadl/overview");
+        this.cadlTargets = res.targets || this.cadlTargets;
+        this.cadlSamples = res.samples || [];
+        if (!this.cadlSource && this.cadlSamples.length) {
+          this.cadlSelectedSample = this.cadlSamples[0].id;
+          this.cadlSource = this.cadlSamples[0].source;
+        }
+      } catch (error) {
+        this.cadlError = error.message;
+      }
+    },
+    loadCadlSample() {
+      const found = this.cadlSamples.find((s) => s.id === this.cadlSelectedSample);
+      if (found) {
+        this.cadlSource = found.source;
+        this.cadlError = "";
+        this.cadlCompileResult = null;
+        this.cadlMigrateResult = null;
+      }
+    },
+    async exportLiveToCadl() {
+      this.cadlError = "";
+      try {
+        const res = await this.api("/api/admin/cadl/export?name=mangopanel_live");
+        this.cadlSource = res.source || "";
+        this.cadlCompileResult = {
+          architecture: "mangopanel_live",
+          target: "mangopanel",
+          artifact_format: "json",
+          artifact: "",
+          ir: res.ir,
+          evaluation: res.evaluation,
+        };
+        this.message = "Exported live MangoPanel infrastructure to UCADL";
+      } catch (error) {
+        this.cadlError = error.message;
+      }
+    },
+    async compileCadl() {
+      this.cadlCompiling = true;
+      this.cadlError = "";
+      try {
+        const res = await this.api("/api/admin/cadl/compile", {
+          method: "POST",
+          body: JSON.stringify({ source: this.cadlSource, target: this.cadlTarget }),
+        });
+        this.cadlCompileResult = res;
+      } catch (error) {
+        this.cadlError = error.message;
+      } finally {
+        this.cadlCompiling = false;
+      }
+    },
+    async migrateCadl(dryRun = true) {
+      this.cadlMigrating = true;
+      this.cadlError = "";
+      try {
+        const res = await this.api("/api/admin/cadl/migrate", {
+          method: "POST",
+          body: JSON.stringify({ source: this.cadlSource, dry_run: dryRun }),
+        });
+        this.cadlMigrateResult = res;
+        this.message = dryRun
+          ? `Dry-run complete: ${(res.actions || []).length} planned action(s)`
+          : `Migration applied: ${(res.actions || []).length} action(s) executed`;
+      } catch (error) {
+        this.cadlError = error.message;
+      } finally {
+        this.cadlMigrating = false;
+      }
+    },
     async applyModsecRules() {
       this.modsecApplying = true;
       try {
@@ -1433,6 +1518,9 @@ createApp({
             this.systemBackup = { ...this.systemBackup, ...(result.backup || {}) };
             break;
           }
+          case "cadl":
+            await this.loadCadlOverview();
+            break;
           case "default-page":
             await this.loadDefaultPage();
             break;

@@ -492,6 +492,7 @@
                 <li><a href="#client-api">Client Area API</a></li>
                 <li><a href="#admin-api">Admin Area API</a></li>
                 <li><a href="#reseller-api">Reseller Area API</a></li>
+                <li><a href="#ucadl">Cloud DSL (UCADL) &amp; Migration</a></li>
             </ul>
         </aside>
 
@@ -2262,6 +2263,51 @@ print(res.json())</code></pre>
                 </div>
             </section>
 
+            <section id="ucadl" class="docs-section">
+                <h1>Cloud Architecture Definition Language (UCADL)</h1>
+                <p>MangoPanel includes a built-in semantic compiler and migration engine for the <strong>Unified Cloud Architecture Definition Language (UCADL)</strong>. Admins can define hosting <code>plan</code>, <code>account</code>, <code>storage</code>, <code>site</code>, <code>data_service</code>, <code>mailbox</code>, <code>dns_zone</code>, and <code>schedule</code> blocks in vendor-neutral syntax, compile to multiple IaC targets (<code>mangopanel</code>, <code>terraform_aws</code>, <code>docker_compose</code>, <code>kubernetes</code>), evaluate portability and semantic fidelity scores, and run idempotent live migrations.</p>
+
+                <h2>Example UCADL Specification</h2>
+                <pre><code>architecture acme_hosting {
+  plan business_cloud {
+    name: "Business Cloud"
+    cpu_limit: "2"
+    memory_mb: 4096
+    storage_mb: 51200
+    inode_limit: 500000
+    max_websites: 10
+  }
+
+  account acme_acct {
+    username: "acme01"
+    plan: business_cloud
+    status: "active"
+  }
+
+  storage acme_disk {
+    kind: filesystem
+    account: acme_acct
+    capacity_mb: 51200
+    inodes: 500000
+  }
+
+  site acme_web {
+    domain: "acme.example.com"
+    account: acme_acct
+    php_version: "8.3"
+    ssl_status: "active"
+  }
+}</code></pre>
+
+                <h2>Admin API Endpoints</h2>
+                <ul>
+                    <li><code>GET /api/admin/cadl/overview</code> — Supported targets and built-in UCADL templates.</li>
+                    <li><code>POST /api/admin/cadl/parse</code> — Validate and inspect AST + Semantic IR.</li>
+                    <li><code>POST /api/admin/cadl/compile</code> — Compile UCADL to <code>mangopanel</code>, <code>terraform_aws</code>, <code>docker_compose</code>, or <code>kubernetes</code> with portability diagnostics.</li>
+                    <li><code>GET /api/admin/cadl/export</code> — Export live MangoPanel plans, accounts, storage, sites, databases, mailboxes, DNS, and cron jobs into UCADL.</li>
+                    <li><code>POST /api/admin/cadl/migrate</code> — Preview (<code>dry_run: true</code>) or apply (<code>dry_run: false</code>) UCADL definitions into MangoPanel.</li>
+                </ul>
+            </section>
         </main>
     </div>
 

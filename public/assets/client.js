@@ -4216,30 +4216,13 @@ const app = createApp({
       await this.createBackup();
     },
     async downloadBackup(backupId) {
-      try {
-        const response = await fetch(`/api/client/backups/${backupId}/download`, {
-          headers: {
-            Accept: "application/gzip",
-            ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-          },
-        });
-        if (!response.ok) {
-          const payload = await response.json().catch(() => ({}));
-          throw new Error(payload.error || "download_failed");
-        }
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `backup-${backupId}.tar.gz`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(url);
-        this.notify("Backup download started.", "success");
-      } catch (err) {
-        this.notify(err.message, "error");
-      }
+      const a = document.createElement("a");
+      a.href = `/api/client/backups/${backupId}/download`;
+      a.download = `backup-${backupId}.tar.gz`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      this.notify("Backup download started.", "success");
     },
     async restoreBackup(backupId) {
       if (!confirm("Are you sure you want to restore this backup? This will overwrite your current files and databases.")) return;
