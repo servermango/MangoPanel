@@ -1184,6 +1184,10 @@ class Agent:
             return self.install_script(conn, job)
         if job_type == "suspend_account":
             conn.execute("UPDATE hosting_accounts SET status = 'suspended' WHERE id = ?", (job["target_id"],))
+            conn.execute(
+                "UPDATE whmcs_services SET state = 'suspended' WHERE account_id = ? AND state = 'active'",
+                (job["target_id"],),
+            )
             account = conn.execute("SELECT * FROM hosting_accounts WHERE id = ?", (job["target_id"],)).fetchone()
             if account:
                 sync_account_suspension_marker(account, True)
@@ -1195,6 +1199,10 @@ class Agent:
             # Keep the marker and DB state active before stopping anything so a partial
             # stop cannot briefly expose the account through the web edge.
             conn.execute("UPDATE hosting_accounts SET status = 'hard_suspended' WHERE id = ?", (job["target_id"],))
+            conn.execute(
+                "UPDATE whmcs_services SET state = 'suspended' WHERE account_id = ? AND state = 'active'",
+                (job["target_id"],),
+            )
             sync_account_suspension_marker(account, True)
             stack = conn.execute("SELECT compose_path FROM account_stacks WHERE account_id = ?", (job["target_id"],)).fetchone()
             if stack and stack["compose_path"]:
@@ -1214,6 +1222,10 @@ class Agent:
                 start_result = self.apply_stack(stack["compose_path"], account["username"], plan["total_cpu_limit"] if plan else "2")
                 conn.execute("UPDATE account_stacks SET status = ?, last_applied_at = CURRENT_TIMESTAMP, last_error = NULL WHERE account_id = ?", (start_result.get("status", "applied"), job["target_id"]))
             conn.execute("UPDATE hosting_accounts SET status = 'active' WHERE id = ?", (job["target_id"],))
+            conn.execute(
+                "UPDATE whmcs_services SET state = 'active' WHERE account_id = ? AND state = 'suspended'",
+                (job["target_id"],),
+            )
             if account:
                 sync_account_suspension_marker(account, False)
             return {"account_id": job["target_id"], "status": "active", "stack": start_result}

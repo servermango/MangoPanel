@@ -8202,6 +8202,7 @@ class MangoHandler(BaseHTTPRequestHandler):
                     raise ApiError(HTTPStatus.NOT_FOUND, "client_not_found")
                 if user["status"] != "active":
                     raise ApiError(HTTPStatus.CONFLICT, "client_is_not_active")
+                whmcs.guard_identity(conn, user_id)
                 token_id = secrets.token_urlsafe(16)
                 imp_token = create_jwt(
                     {"sub": user_id, "actor_type": "user", "purpose": "impersonation_exchange", "admin_id": actor["id"], "jti": token_id},
@@ -8429,7 +8430,6 @@ class MangoHandler(BaseHTTPRequestHandler):
                 verify_admin_sensitive_change(actor, body)
                 account_id = positive_int(path.split("/")[-1], "invalid_registrar_account_id")
                 account = conn.execute(
-                    "SELECT ra.*, rp.key AS provider_key FROM registrar_accounts ra JOIN registrar_providers rp ON rp.id = ra.provider_id WHERE ra.id = ?",
                     (account_id,),
                 ).fetchone()
                 if not account:
@@ -9290,6 +9290,7 @@ class MangoHandler(BaseHTTPRequestHandler):
                 if not account:
                     raise ApiError(HTTPStatus.NOT_FOUND, "hosting_account_not_found")
                 conn.execute("UPDATE hosting_accounts SET status = 'suspended' WHERE id = ?", (account_id,))
+                conn.execute("UPDATE whmcs_services SET state = 'suspended' WHERE account_id = ? AND state = 'active'", (account_id,))
                 job_id = enqueue_agent_job(conn, "suspend_account", "hosting_account", account_id, {})
                 sync_account_suspension_marker(account, True)
                 log_audit(conn, "admin", actor["id"], "suspend_account", "hosting_account", account_id)
@@ -9302,6 +9303,7 @@ class MangoHandler(BaseHTTPRequestHandler):
                     raise ApiError(HTTPStatus.NOT_FOUND, "hosting_account_not_found")
                 # Fail closed immediately. The agent then stops the account's compose stack.
                 conn.execute("UPDATE hosting_accounts SET status = 'hard_suspended' WHERE id = ?", (account_id,))
+                conn.execute("UPDATE whmcs_services SET state = 'suspended' WHERE account_id = ? AND state = 'active'", (account_id,))
                 sync_account_suspension_marker(account, True)
                 job_id = enqueue_agent_job(conn, "hard_suspend_account", "hosting_account", account_id, {})
                 log_audit(conn, "admin", actor["id"], "hard_suspend_account", "hosting_account", account_id)
