@@ -37,7 +37,19 @@ def _emit_mangopanel(ir: SemanticIR) -> str:
     }
     for node in ir.topological_nodes():
         entry = {"name": node.name, **node.attributes}
-        if node.kind == "plan":
+        if node.kind == "firewall":
+            docs.extend([
+                "---",
+                "apiVersion: networking.k8s.io/v1",
+                "kind: NetworkPolicy",
+                "metadata:",
+                f"  name: {kname}",
+                f"  namespace: {ns}",
+                "spec:",
+                "  podSelector: {}",
+                "  policyTypes: [Ingress, Egress]",
+            ])
+        elif node.kind == "plan":
             manifest["plans"].append(entry)
         elif node.kind == "account":
             manifest["accounts"].append(entry)
@@ -228,11 +240,50 @@ def _emit_terraform_aws(ir: SemanticIR) -> str:
         tid = _safe_id(node.name)
         if node.kind == "network":
             vpc_ref = f"aws_vpc.{tid}.id"
+            cidr = str(node.attributes.get("cidr", "10.0.0.0/16"))
             blocks.extend([
                 f'resource "aws_vpc" "{tid}" {{',
-                '  cidr_block           = "10.0.0.0/16"',
+                f'  cidr_block           = "{cidr}"',
                 '  enable_dns_hostnames = true',
                 f'  tags = {{ Name = "{ir.name}-{node.name}" }}',
+                '}',
+                '',
+            ])
+            if node.attributes.get("public_subnet"):
+                blocks.extend([
+                    f'resource "aws_subnet" "{tid}_public" {{',
+                    f'  vpc_id                  = aws_vpc.{tid}.id',
+                    f'  cidr_block              = "{node.attributes["public_subnet"]}"',
+                    '  map_public_ip_on_launch = true',
+                    f'  tags = {{ Name = "{ir.name}-{node.name}-public" }}',
+                    '}',
+                    '',
+                ])
+            if node.attributes.get("private_subnet"):
+                blocks.extend([
+                    f'resource "aws_subnet" "{tid}_private" {{',
+                    f'  vpc_id     = aws_vpc.{tid}.id',
+                    f'  cidr_block = "{node.attributes["private_subnet"]}"',
+                    f'  tags = {{ Name = "{ir.name}-{node.name}-private" }}',
+                    '}',
+                    '',
+                ])
+        elif node.kind == "firewall":
+            blocks.extend([
+                f'resource "aws_security_group" "{tid}" {{',
+                f'  name   = "{ir.name}-{tid}"',
+                f'  vpc_id = {vpc_ref}',
+            ])
+            ingress_rules = node.attributes.get("ingress")
+            if isinstance(ingress_rules, list):
+                for rule in ingress_rules:
+                    if isinstance(rule, dict):
+                        r_port = int(rule.get("port", 443))
+                        r_proto = str(rule.get("proto", "tcp"))
+                        r_cidr = str(rule.get("cidr") or rule.get("source") or "0.0.0.0/0")
+                        blocks.append(f'  ingress {{ from_port = {r_port}; to_port = {r_port}; protocol = "{r_proto}"; cidr_blocks = ["{r_cidr}"] }}')
+            blocks.extend([
+                '  egress { from_port = 0; to_port = 0; protocol = "-1"; cidr_blocks = ["0.0.0.0/0"] }',
                 '}',
                 '',
             ])
@@ -265,6 +316,73 @@ def _emit_terraform_aws(ir: SemanticIR) -> str:
                     '',
                 ])
         elif node.kind in {"workload", "site"}:
+            runtime = str(node.attributes.get("runtime", "container")).lower()
+            if node.kind == "workload" and runtime in {"vm", "vps"}:
+                cap = node.attributes.get("capacity") if isinstance(node.attributes.get("capacity"), dict) else {}
+                inst_type = str(node.attributes.get("instance_type") or ("t3.medium" if int(cap.get("memory_mb", 2048)) >= 4096 else "t3.small"))
+                fw_ref = node.attributes.get("firewall")
+                sg_expr = f"[aws_security_group.{_safe_id(fw_ref)}.id]" if fw_ref else "[aws_security_group.web_sg.id]"
+                autoscale = node.attributes.get("autoscale")
+                if isinstance(autoscale, dict):
+                    min_sz = int(autoscale.get("min_instances", 1))
+                    max_sz = int(autoscale.get("max_instances", 4))
+                    target_cpu = int(autoscale.get("target_cpu", autoscale.get("target_percent", 70)))
+                    blocks.extend([
+                        f'resource "aws_launch_template" "{tid}_lt" {{',
+                        f'  name_prefix   = "{ir.name}-{tid}-"',
+                        '  image_id      = "ami-0abcdef1234567890"',
+                        f'  instance_type = "{inst_type}"',
+                        f'  vpc_security_group_ids = {sg_expr}',
+                        '}',
+                        '',
+                        f'resource "aws_autoscaling_group" "{tid}_asg" {{',
+                        f'  name                = "{ir.name}-{tid}-asg"',
+                        f'  min_size            = {min_sz}',
+                        f'  max_size            = {max_sz}',
+                        f'  desired_capacity    = {int(node.attributes.get("instances", min_sz) or min_sz)}',
+                        '  vpc_zone_identifier = var.public_subnet_ids',
+                        f'  launch_template {{ id = aws_launch_template.{tid}_lt.id; version = "$Latest" }}',
+                        '}',
+                        '',
+                        f'resource "aws_autoscaling_policy" "{tid}_cpu_policy" {{',
+                        f'  name                   = "{ir.name}-{tid}-cpu-target"',
+                        f'  autoscaling_group_name = aws_autoscaling_group.{tid}_asg.name',
+                        '  policy_type            = "TargetTrackingScaling"',
+                        '  target_tracking_configuration {',
+                        '    predefined_metric_specification { predefined_metric_type = "ASGAverageCPUUtilization" }',
+                        f'    target_value = {target_cpu}.0',
+                        '  }',
+                        '}',
+                        '',
+                    ])
+                else:
+                    local_ip = node.attributes.get("local_ip")
+                    pub_ip = node.attributes.get("public_ip")
+                    assoc_pub = str(bool(pub_ip)).lower()
+                    blocks.extend([
+                        f'resource "aws_instance" "{tid}" {{',
+                        '  ami                         = "ami-0abcdef1234567890"',
+                        f'  instance_type               = "{inst_type}"',
+                        f'  vpc_security_group_ids      = {sg_expr}',
+                        f'  associate_public_ip_address = {assoc_pub}',
+                    ])
+                    if local_ip:
+                        blocks.append(f'  private_ip                  = "{local_ip}"')
+                    blocks.extend([
+                        f'  tags = {{ Name = "{ir.name}-{node.name}" }}',
+                        '}',
+                        '',
+                    ])
+                    if str(pub_ip).lower() in {"elastic", "true"}:
+                        blocks.extend([
+                            f'resource "aws_eip" "{tid}_eip" {{',
+                            f'  instance = aws_instance.{tid}.id',
+                            '  domain   = "vpc"',
+                            '}',
+                            '',
+                        ])
+                continue
+
             domain = node.attributes.get("domain", node.name)
             image = node.attributes.get("image") or "litespeedtech/openlitespeed:latest"
             replicas = int(node.attributes.get("instances", 1) or 1)
@@ -425,7 +543,19 @@ def _emit_kubernetes(ir: SemanticIR) -> str:
     ]
     for node in nodes:
         kname = _safe_id(node.name).replace("_", "-")
-        if node.kind == "plan":
+        if node.kind == "firewall":
+            docs.extend([
+                "---",
+                "apiVersion: networking.k8s.io/v1",
+                "kind: NetworkPolicy",
+                "metadata:",
+                f"  name: {kname}",
+                f"  namespace: {ns}",
+                "spec:",
+                "  podSelector: {}",
+                "  policyTypes: [Ingress, Egress]",
+            ])
+        elif node.kind == "plan":
             mem_mb = int(node.attributes.get("memory_mb", 1024) or 1024)
             cpu_lim = str(node.attributes.get("cpu_limit", "1"))
             docs.extend([

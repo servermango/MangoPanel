@@ -10,6 +10,7 @@ from .ast_nodes import BlockNode, DocumentNode, SourceSpan
 CANONICAL_KINDS = {
     "requirement": "PORTABLE_CORE",
     "network": "PORTABLE_CORE",
+    "firewall": "PORTABLE_CORE",
     "workload": "PORTABLE_CORE",
     "storage": "PORTABLE_CORE",
     "data_service": "PORTABLE_CORE",
@@ -29,6 +30,7 @@ KIND_ALIASES = {
     "cron": "schedule",
     "website": "site",
     "dns": "dns_zone",
+    "security_group": "firewall",
     "hosting_plan": "plan",
     "hosting_account": "account",
 }
@@ -38,6 +40,7 @@ REFERENCE_FIELDS = {
     "plan": "plan",
     "account": "account",
     "network": "network",
+    "firewall": "firewall",
     "target": "workload",
     "site": "site",
     "storage": "storage",
@@ -106,6 +109,7 @@ class SemanticIR:
             "requirement",
             "plan",
             "network",
+            "firewall",
             "account",
             "storage",
             "workload",

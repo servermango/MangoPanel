@@ -183,6 +183,119 @@ class UCADLUnitTests(unittest.TestCase):
         self.assertEqual(compile_ucadl(obj_src, target="terraform_aws")["evaluation"]["counts_by_fidelity"]["EXACT"], 1)
         self.assertEqual(compile_ucadl(fs_src, target="terraform_aws")["evaluation"]["counts_by_fidelity"]["PARTIAL"], 1)
 
+    def test_real_life_aws_5vps_autoscale_s3_mysql_firewall(self):
+        aws_ucadl = """
+architecture ecommerce_aws_prod {
+  requirement prod_slo { availability: "99.95%" max_latency_ms: 150 cost_class: balanced }
+
+  network prod_vpc {
+    exposure: public
+    cidr: "10.20.0.0/16"
+    public_subnet: "10.20.1.0/24"
+    private_subnet: "10.20.2.0/24"
+  }
+
+  firewall public_web_fw {
+    network: prod_vpc
+    ingress: [
+      { port: 443, proto: tcp, cidr: "0.0.0.0/0" },
+      { port: 80,  proto: tcp, cidr: "0.0.0.0/0" }
+    ]
+  }
+  firewall bastion_ssh_fw {
+    network: prod_vpc
+    ingress: [{ port: 22, proto: tcp, cidr: "203.0.113.10/32" }]
+  }
+  firewall private_db_fw {
+    network: prod_vpc
+    ingress: [{ port: 3306, proto: tcp, cidr: "10.20.0.0/16" }]
+  }
+
+  workload web_vps_1 {
+    runtime: vm
+    capacity: { cpu: 2, memory_mb: 4096 }
+    network: prod_vpc
+    firewall: public_web_fw
+    local_ip: "10.20.1.11"
+    public_ip: "elastic"
+  }
+  workload web_vps_2 {
+    runtime: vm
+    capacity: { cpu: 2, memory_mb: 4096 }
+    network: prod_vpc
+    firewall: public_web_fw
+    local_ip: "10.20.1.12"
+    public_ip: "elastic"
+  }
+  workload api_autoscale_vps {
+    runtime: vm
+    capacity: { cpu: 4, memory_mb: 8192 }
+    instances: 2
+    network: prod_vpc
+    firewall: public_web_fw
+    local_ip: "10.20.2.20"
+    public_ip: false
+    autoscale: { min_instances: 1, max_instances: 6, target_cpu: 70, cooldown_s: 300 }
+  }
+  workload worker_vps {
+    runtime: vm
+    capacity: { cpu: 2, memory_mb: 4096 }
+    network: prod_vpc
+    firewall: private_db_fw
+    local_ip: "10.20.2.21"
+    public_ip: false
+  }
+  workload bastion_vps {
+    runtime: vm
+    capacity: { cpu: 1, memory_mb: 1024 }
+    network: prod_vpc
+    firewall: bastion_ssh_fw
+    local_ip: "10.20.1.50"
+    public_ip: "elastic"
+  }
+
+  storage media_bucket { kind: object, capacity_mb: 102400, public_read: true }
+  storage backup_bucket { kind: object, capacity_mb: 512000, public_read: false }
+
+  data_service primary_mysql {
+    kind: relational_database
+    engine: mysql
+    mode: managed
+    network: prod_vpc
+    firewall: private_db_fw
+    local_ip: "10.20.2.30"
+  }
+  data_service analytics_mysql {
+    kind: relational_database
+    engine: mysql
+    mode: managed
+    network: prod_vpc
+    firewall: private_db_fw
+    local_ip: "10.20.2.31"
+  }
+
+  endpoint public_alb {
+    target: api_autoscale_vps
+    protocol: https
+    exposure: public
+    public_ip: "elastic"
+    local_ip: "10.20.1.10"
+  }
+}
+"""
+        res = compile_ucadl(aws_ucadl, target="terraform_aws", strict_references=True)
+        self.assertEqual(res["ir"]["node_count"], 15)
+        self.assertEqual(res["evaluation"]["portability_score"], 100.0)
+        hcl = res["artifact"]
+        self.assertEqual(hcl.count('resource "aws_instance"'), 4)
+        self.assertEqual(hcl.count('resource "aws_autoscaling_group"'), 1)
+        self.assertEqual(hcl.count('resource "aws_s3_bucket"'), 2)
+        self.assertEqual(hcl.count('resource "aws_db_instance"'), 2)
+        self.assertEqual(hcl.count('resource "aws_eip"'), 3)
+        self.assertIn('resource "aws_autoscaling_policy"', hcl)
+        self.assertIn('cidr_blocks = ["203.0.113.10/32"]', hcl)
+        self.assertIn('private_ip                  = "10.20.1.11"', hcl)
+
     def test_downstream_validators(self):
         dv = validate_downstream_artifacts()
         for bname, res in dv.items():
