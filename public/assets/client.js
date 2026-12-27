@@ -1190,7 +1190,7 @@ const app = createApp({
         host: host,
         port: runtime.sftp_port || 18104,
         user: runtime.sftp_user || (account?.username || "—"),
-        path: account?.base_path || "/home/user",
+        path: account?.username ? `/home/${account.username}` : "/home/user",
       };
     },
     ftpInfo() {
@@ -4216,13 +4216,18 @@ const app = createApp({
       await this.createBackup();
     },
     async downloadBackup(backupId) {
-      const a = document.createElement("a");
-      a.href = `/api/client/backups/${backupId}/download`;
-      a.download = `backup-${backupId}.tar.gz`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      this.notify("Backup download started.", "success");
+      try {
+        const payload = await this.api(`/api/client/backups/${backupId}/download-token`, { method: "POST" });
+        const a = document.createElement("a");
+        a.href = payload.download_url || `/api/client/backups/${backupId}/download`;
+        a.download = payload.filename || `backup-${backupId}.tar.gz`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        this.notify("Backup download started.", "success");
+      } catch (error) {
+        this.notify(error.message || "Backup download failed.", "error");
+      }
     },
     async restoreBackup(backupId) {
       if (!confirm("Are you sure you want to restore this backup? This will overwrite your current files and databases.")) return;

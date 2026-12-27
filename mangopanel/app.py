@@ -2815,6 +2815,11 @@ class MangoHandler(BaseHTTPRequestHandler):
         return actor
 
     def _require_auth_unscoped(self, *allowed_actor_types):
+        req_path = urlparse(self.path).path.rstrip("/")
+        is_backup_dl_req = (
+            self.command == "GET"
+            and bool(re.fullmatch(r"/api/client/backups/\d+/download", req_path))
+        )
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             token_q = (self.query_params.get("token") or self.query_params.get("api_key") or [""])[0].strip()
@@ -2824,6 +2829,12 @@ class MangoHandler(BaseHTTPRequestHandler):
             api_key_hdr = self.headers.get("X-API-Key", "").strip()
             if api_key_hdr:
                 auth = f"Bearer {api_key_hdr}"
+        if not auth.startswith("Bearer ") and is_backup_dl_req:
+            cookie_header = self.headers.get("Cookie", "")
+            if cookie_header:
+                m = re.search(r"(?:^|;\s*)mp_client_token=([^;]+)", cookie_header)
+                if m:
+                    auth = f"Bearer {m.group(1).strip()}"
         if not auth.startswith("Bearer "):
             raise ApiError(HTTPStatus.UNAUTHORIZED, "missing_bearer_token")
         raw_token = auth.removeprefix("Bearer ").strip()
@@ -2938,6 +2949,26 @@ class MangoHandler(BaseHTTPRequestHandler):
                         return user_dict
 
         token_actor_type = payload.get("actor_type")
+        if payload.get("purpose") == "backup_download":
+            dl_backup_id = payload.get("backup_id")
+            if (
+                not is_backup_dl_req
+                or not dl_backup_id
+                or req_path != f"/api/client/backups/{int(dl_backup_id)}/download"
+                or token_actor_type not in allowed_actor_types
+            ):
+                raise ApiError(HTTPStatus.UNAUTHORIZED, "invalid_access_token")
+            table = "admins" if token_actor_type == "admin" else "users"
+            with connect(CONFIG.db_path) as conn:
+                actor = conn.execute(f"SELECT * FROM {table} WHERE id = ? AND status = 'active'", (payload["sub"],)).fetchone()
+                if not actor:
+                    raise ApiError(HTTPStatus.UNAUTHORIZED, "actor_not_found")
+                actor_dict = row_to_dict(actor)
+                actor_dict["actor_type"] = token_actor_type
+                actor_dict["backup_download_id"] = int(dl_backup_id)
+                if payload.get("account_id") is not None:
+                    actor_dict["backup_download_account_id"] = int(payload["account_id"])
+                return actor_dict
         if payload.get("purpose") != "access":
             raise ApiError(HTTPStatus.UNAUTHORIZED, "invalid_access_token")
 
@@ -5099,9 +5130,41 @@ class MangoHandler(BaseHTTPRequestHandler):
                     (account["id"], backup_id, job_id, backup["website_id"], int(include_database)),
                 )
                 return self.json_response({"restoring": True, "backup_id": backup_id, "job_id": job_id})
+            if path.startswith("/api/client/backups/") and path.endswith("/download-token") and method == "POST":
+                require_account(account)
+                backup_id = path_int_id(path, "/api/client/backups/")
+                backup = conn.execute("SELECT * FROM backups WHERE id = ? AND account_id = ?", (backup_id, account["id"])).fetchone()
+                if not backup:
+                    raise ApiError(HTTPStatus.NOT_FOUND, "backup_not_found")
+                if backup["status"] != "completed":
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "backup_not_completed")
+                artifact_path = Path(backup["artifact_path"] or "")
+                if not artifact_path.exists() or not artifact_path.is_file():
+                    raise ApiError(HTTPStatus.NOT_FOUND, "backup_artifact_missing")
+                dl_token = create_jwt(
+                    {
+                        "sub": actor["id"],
+                        "actor_type": actor["actor_type"],
+                        "purpose": "backup_download",
+                        "backup_id": backup_id,
+                        "account_id": account["id"],
+                    },
+                    CONFIG.jwt_secret,
+                    120,
+                )
+                return self.json_response({
+                    "token": dl_token,
+                    "expires_in": 120,
+                    "filename": artifact_path.name,
+                    "download_url": f"/api/client/backups/{backup_id}/download?token={dl_token}&account_id={account['id']}",
+                })
             if path.startswith("/api/client/backups/") and path.endswith("/download") and method == "GET":
                 require_account(account)
                 backup_id = path_int_id(path, "/api/client/backups/")
+                if actor.get("backup_download_account_id") is not None and int(actor["backup_download_account_id"]) != int(account["id"]):
+                    raise ApiError(HTTPStatus.FORBIDDEN, "hosting_account_access_denied")
+                if actor.get("backup_download_id") is not None and int(actor["backup_download_id"]) != int(backup_id):
+                    raise ApiError(HTTPStatus.FORBIDDEN, "invalid_backup_download_token")
                 backup = conn.execute("SELECT * FROM backups WHERE id = ? AND account_id = ?", (backup_id, account["id"])).fetchone()
                 if not backup:
                     raise ApiError(HTTPStatus.NOT_FOUND, "backup_not_found")
@@ -5693,7 +5756,8 @@ class MangoHandler(BaseHTTPRequestHandler):
                     "SELECT COUNT(*) AS count FROM backups WHERE account_id = ? AND status IN ('queued','running')",
                     (account["id"],),
                 ).fetchone()["count"]
-                return self.json_response({"backups": rows_to_dicts(rows), "backup_in_progress": bool(active)})
+                items = [client_visible_backup(account, row) for row in rows]
+                return self.json_response({"backups": items, "backup_in_progress": bool(active)})
             if path == "/api/client/backups" and method == "POST":
                 require_active_account(account)
                 body = self.read_json() if self.headers.get("Content-Length", "0") != "0" else {}
@@ -11950,6 +12014,33 @@ def client_sync_jobs(conn, account, limit=50):
         tuple([account["id"]] * 13 + [limit]),
     ).fetchall()
     return [client_visible_job(account, row) for row in rows]
+
+
+def client_visible_backup(account, row):
+    """Normalize backup row paths to container-relative /home/<user>/... display paths."""
+    item = row_to_dict(row)
+    raw_path = item.get("artifact_path")
+    if raw_path:
+        artifact = Path(str(raw_path))
+        base = Path(account["base_path"]).resolve()
+        try:
+            rel_path = str(artifact.resolve().relative_to(base))
+        except (OSError, ValueError):
+            rel_path = f"backups/{artifact.name}" if artifact.name else ""
+        username = str(account.get("username") or "").strip()
+        display_path = f"/home/{username}/{rel_path}" if username and rel_path else (rel_path or artifact.name)
+        exists = artifact.exists() and artifact.is_file()
+        item["relative_path"] = rel_path
+        item["display_path"] = display_path
+        item["artifact_path"] = display_path
+        item["file_exists"] = exists
+        item["file_size_bytes"] = artifact.stat().st_size if exists else None
+    else:
+        item["relative_path"] = None
+        item["display_path"] = None
+        item["file_exists"] = False
+        item["file_size_bytes"] = None
+    return item
 
 
 def client_visible_job(account, row):

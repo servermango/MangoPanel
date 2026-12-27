@@ -324,12 +324,13 @@
         margin: 0;
       }
 
-      .input-group {
+      .login-card .input-group {
+        display: block;
         position: relative;
         margin-bottom: 20px;
       }
 
-      .input-group label {
+      .login-card .input-group label {
         display: block;
         font-size: 12px;
         font-weight: 600;
@@ -362,7 +363,8 @@
         stroke-width: 2;
       }
 
-      .input-field {
+      .login-card .input-field,
+      .login-card .input-group input.input-field {
         width: 100%;
         padding: 12px 16px 12px 42px;
         border: 1px solid var(--line);
@@ -373,6 +375,10 @@
         font-family: inherit;
         box-sizing: border-box;
         transition: border-color 0.2s, background-color 0.2s, box-shadow 0.2s;
+      }
+
+      .login-card .input-wrapper:has(.toggle-password) .input-field {
+        padding-right: 44px;
       }
 
       .input-field:focus {

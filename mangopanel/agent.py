@@ -777,7 +777,7 @@ class Agent:
             results = []
             accounts = db_conn.execute("SELECT * FROM hosting_accounts ORDER BY id").fetchall()
             for account in accounts:
-                if str(account["status"] or "").lower() in {"hard_suspended", "suspended", "stopped", "deleted", "migrated"}:
+                if str(account["status"] or "").lower() in {"hard_suspended", "suspended", "stopped", "deleted", "migrated", "error"}:
                     continue
                 websites = db_conn.execute("SELECT * FROM websites WHERE account_id = ? AND status <> 'migrated'", (account["id"],)).fetchall()
                 if not websites:

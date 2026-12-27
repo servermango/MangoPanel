@@ -1986,7 +1986,7 @@
                     <tr v-for="backup in filteredBackups" :key="backup.id">
                       <td>#{{ backup.id }}</td><td><span class="pill">{{ backup.kind }}</span></td><td><span class="pill" :class="backup.status">{{ backup.status }}</span></td>
                       <td><strong>{{ backup.website_domain || 'Account' }}</strong><small>{{ backup.created_at }}</small></td>
-                      <td><small>{{ backup.artifact_path || '—' }}</small><div v-if="backup.status === 'completed'" class="actions" style="margin-top:.5rem;"><button class="small-button" @click="downloadBackup(backup.id)">Download</button><button class="small-button" @click="restoreBackup(backup.id)">{{ backup.website_id ? 'Restore this backup' : 'Restore account backup' }}</button></div></td>
+                      <td><small>{{ backup.display_path || backup.artifact_path || '—' }}</small><small v-if="backup.file_size_bytes" class="muted" style="display:block;">{{ (backup.file_size_bytes / (1024 * 1024)).toFixed(1) }} MB</small><div v-if="backup.status === 'completed'" class="actions" style="margin-top:.5rem;"><button class="small-button" @click="downloadBackup(backup.id)">Download</button><button class="small-button" @click="restoreBackup(backup.id)">{{ backup.website_id ? 'Restore this backup' : 'Restore account backup' }}</button></div></td>
                     </tr>
                     <tr v-if="!filteredBackups.length"><td colspan="5" class="empty-row">{{ backupSiteId === 'all' ? 'No backups yet. Click Create backup to create one.' : 'No backups are available for this site yet.' }}</td></tr>
                   </tbody>
@@ -4452,6 +4452,6 @@
     </div>
 
     <script src="/assets/vue.global.prod.js"></script>
-    <script src="/assets/client.js?v=1.0.26"></script>
+    <script src="/assets/client.js?v=1.0.27"></script>
   </body>
 </html>
