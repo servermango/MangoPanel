@@ -285,7 +285,11 @@ architecture ecommerce_aws_prod {
 """
         res = compile_ucadl(aws_ucadl, target="terraform_aws", strict_references=True)
         self.assertEqual(res["ir"]["node_count"], 15)
+        self.assertEqual(res["ir"]["edge_count"], 18)
         self.assertEqual(res["evaluation"]["portability_score"], 100.0)
+        for t in ("mangopanel", "docker_compose", "kubernetes"):
+            t_res = compile_ucadl(aws_ucadl, target=t, strict_references=True)
+            self.assertGreater(len(t_res["artifact"]), 50)
         hcl = res["artifact"]
         self.assertEqual(hcl.count('resource "aws_instance"'), 4)
         self.assertEqual(hcl.count('resource "aws_autoscaling_group"'), 1)

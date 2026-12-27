@@ -33,22 +33,13 @@ def _emit_mangopanel(ir: SemanticIR) -> str:
         "dns_zones": [],
         "mailboxes": [],
         "schedules": [],
+        "firewalls": [],
         "requirements": ir.requirements,
     }
     for node in ir.topological_nodes():
         entry = {"name": node.name, **node.attributes}
         if node.kind == "firewall":
-            docs.extend([
-                "---",
-                "apiVersion: networking.k8s.io/v1",
-                "kind: NetworkPolicy",
-                "metadata:",
-                f"  name: {kname}",
-                f"  namespace: {ns}",
-                "spec:",
-                "  podSelector: {}",
-                "  policyTypes: [Ingress, Egress]",
-            ])
+            manifest["firewalls"].append(entry)
         elif node.kind == "plan":
             manifest["plans"].append(entry)
         elif node.kind == "account":
