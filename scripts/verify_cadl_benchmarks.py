@@ -95,6 +95,12 @@ def _snapshot_normalized_state(conn):
             "SELECT ha.username, c.schedule, c.command, c.status FROM cron_jobs c JOIN hosting_accounts ha ON ha.id = c.account_id ORDER BY c.command"
         ).fetchall()
     ]
+    dns_zones = [
+        (r["zone_name"], r["username"], r["provider"])
+        for r in conn.execute(
+            "SELECT z.zone_name, ha.username, z.provider FROM dns_zones z JOIN hosting_accounts ha ON ha.id = z.account_id ORDER BY z.zone_name"
+        ).fetchall()
+    ]
     return {
         "plans": plans,
         "hosting_accounts": accounts,
@@ -102,6 +108,7 @@ def _snapshot_normalized_state(conn):
         "databases": databases,
         "mailboxes": mailboxes,
         "cron_jobs": cron_jobs,
+        "dns_zones": dns_zones,
     }
 
 
@@ -198,30 +205,149 @@ def validate_downstream_artifacts():
             dc_path.write_text(dc_yaml)
             dc_proc = subprocess.run(["docker", "compose", "-f", str(dc_path), "config", "--quiet"], capture_output=True, text=True)
 
-            # 2. PyYAML + Kubernetes GVK/required-field validation
+            # 2. PyYAML + Kubernetes GVK, SecretRef, Service->Workload selector, & Ingress->Service check
             k8s_yaml = compile_ucadl(src, "kubernetes")["artifact"]
-            k8s_docs = list(yaml.safe_load_all(k8s_yaml))
-            k8s_ok = all(
-                isinstance(d, dict) and "apiVersion" in d and "kind" in d and "metadata" in d and "name" in d["metadata"]
-                for d in k8s_docs
-            )
+            k8s_docs = [d for d in yaml.safe_load_all(k8s_yaml) if isinstance(d, dict)]
+            secrets = {d["metadata"]["name"] for d in k8s_docs if d.get("kind") == "Secret"}
+            services = {d["metadata"]["name"]: d for d in k8s_docs if d.get("kind") == "Service"}
+            workload_labels = set()
+            secret_refs_ok = True
+            for d in k8s_docs:
+                if d.get("kind") in {"Deployment", "StatefulSet"}:
+                    lbl = d.get("spec", {}).get("template", {}).get("metadata", {}).get("labels", {}).get("app")
+                    if lbl:
+                        workload_labels.add(lbl)
+                    for c in d.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+                        for env in c.get("env", []):
+                            sref = env.get("valueFrom", {}).get("secretKeyRef", {}).get("name")
+                            if sref and sref not in secrets:
+                                secret_refs_ok = False
+            svc_selectors_ok = all(s.get("spec", {}).get("selector", {}).get("app") in workload_labels for s in services.values())
+            ingress_ok = True
+            for d in k8s_docs:
+                if d.get("kind") == "Ingress":
+                    for tls_entry in d.get("spec", {}).get("tls", []):
+                        if tls_entry.get("secretName") not in secrets:
+                            ingress_ok = False
+                    for rule in d.get("spec", {}).get("rules", []):
+                        for p in rule.get("http", {}).get("paths", []):
+                            sname = p.get("backend", {}).get("service", {}).get("name")
+                            if sname and sname not in services:
+                                ingress_ok = False
+            k8s_ok = bool(k8s_docs) and all(
+                "apiVersion" in d and "kind" in d and "metadata" in d and "name" in d["metadata"] for d in k8s_docs
+            ) and secret_refs_ok and svc_selectors_ok and ingress_ok
 
-            # 3. Terraform HCL structural + variable declaration check
+            # 3. Terraform HCL grammar/attribute validation (no multi-assignment single-line blocks,
+            #    hyphenated RDS identifiers, real subnets, mounted EFS volumes)
             tf_hcl = compile_ucadl(src, "terraform_aws")["artifact"]
             braces_balanced = tf_hcl.count("{") == tf_hcl.count("}")
             declared_vars = set(re.findall(r'variable\s+"([a-zA-Z0-9_]+)"', tf_hcl))
             used_vars = set(re.findall(r'var\.([a-zA-Z0-9_]+)', tf_hcl))
             undeclared_vars = sorted(used_vars - declared_vars)
+            single_line_semicolon_blocks = [
+                ln.strip() for ln in tf_hcl.splitlines()
+                if "{" in ln and "}" in ln and ";" in ln and "=" in ln and not ln.strip().startswith("#")
+            ]
+            rds_ids = re.findall(r'identifier\s*=\s*"([^"]+)"', tf_hcl)
+            rds_ids_valid = all(bool(re.match(r"^[a-z][a-z0-9-]*$", rid)) for rid in rds_ids)
+            has_dummy_subnets = "subnet-00000000" in tf_hcl
+            efs_mounted_ok = ("aws_efs_file_system" not in tf_hcl) or (
+                "efs_volume_configuration" in tf_hcl and "mountPoints" in tf_hcl
+            )
 
             validation[bname] = {
                 "docker_compose_config_rc": dc_proc.returncode,
                 "docker_compose_stderr": dc_proc.stderr.strip(),
                 "k8s_documents": len(k8s_docs),
                 "k8s_schema_valid": k8s_ok,
+                "k8s_secret_refs_resolved": secret_refs_ok,
+                "k8s_service_selectors_resolved": svc_selectors_ok,
+                "k8s_ingress_resolved": ingress_ok,
                 "hcl_braces_balanced": braces_balanced,
                 "hcl_undeclared_vars": undeclared_vars,
+                "hcl_semicolon_block_violations": len(single_line_semicolon_blocks),
+                "hcl_rds_identifiers_valid": rds_ids_valid,
+                "hcl_dummy_subnets": has_dummy_subnets,
+                "hcl_efs_mounted_in_ecs": efs_mounted_ok,
             }
     return validation
+
+
+def verify_two_target_behaviour():
+    """Compare materialized stack contracts across MangoPanel runtime generation vs standalone Docker Compose
+    and Kubernetes manifests for `2_hosting_stack`, pairing observable checks with RQ5 constraint predictions."""
+    import yaml
+    from mangopanel.stack import account_paths, build_account_runtime, ensure_account_layout, render_compose
+
+    src = BENCHMARKS["2_hosting_stack"]
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        db_path = tmp_path / "mp.sqlite3"
+        acc_dir = tmp_path / "accounts"
+        seed_dev_data(db_path, acc_dir)
+        acct_base = acc_dir / "acme01"
+        src_local = src.replace('plan: business_cloud status: "active"', f'plan: business_cloud base_path: "{acct_base}" status: "active"')
+
+        with connect(db_path) as conn:
+            mig = migrate_ucadl_to_mangopanel(conn, src_local, dry_run=False)
+            assert mig["applied"] and not mig["errors"], mig["errors"]
+            conn.execute("UPDATE websites SET document_root=? WHERE domain='acme.example.com'", (str(acct_base / "domains/acme.example.com/public_html"),))
+            conn.commit()
+            acc_row = dict(conn.execute("SELECT * FROM hosting_accounts WHERE username = 'acme01'").fetchone())
+            plan_row = dict(conn.execute("SELECT * FROM plans WHERE id = ?", (acc_row["plan_id"],)).fetchone())
+            node_row = dict(conn.execute("SELECT * FROM nodes WHERE id = ?", (acc_row["node_id"],)).fetchone())
+            sites = [dict(r) for r in conn.execute("SELECT * FROM websites WHERE account_id = ?", (acc_row["id"],)).fetchall()]
+            mailboxes = [dict(r) for r in conn.execute("SELECT * FROM mailboxes WHERE account_id = ?", (acc_row["id"],)).fetchall()]
+
+            runtime = build_account_runtime(acc_row)
+            ensure_account_layout(acc_row, plan_row, node_row, sites, runtime=runtime, mailboxes=mailboxes)
+            paths = account_paths(acc_row)
+            mp_compose_yaml = render_compose(acc_row, plan_row, sites, runtime)
+            mp_compose_path = paths["compose"]
+            mp_compose_path.write_text(mp_compose_yaml, encoding="utf-8")
+            mp_dc = subprocess.run(["docker", "compose", "-f", str(mp_compose_path), "config", "--quiet"], capture_output=True, text=True)
+            mp_compose_doc = yaml.safe_load(mp_compose_yaml)
+            vhconf_exists = (paths["stack"] / "vhosts" / "acme.example.com" / "vhconf.conf").exists()
+            quota_json = json.loads((paths["stack"] / "quota.json").read_text())
+
+        with connect(db_path) as conn2:
+            persisted_site = conn2.execute("SELECT domain, ssl_status, php_version FROM websites WHERE domain='acme.example.com'").fetchone()
+            persisted_db = conn2.execute("SELECT name FROM databases WHERE name='acme_prod'").fetchone()
+
+        dc_res = compile_ucadl(src, "docker_compose")
+        dc_path = tmp_path / "standalone.compose.yml"
+        dc_path.write_text(dc_res["artifact"])
+        dc_proc = subprocess.run(["docker", "compose", "-f", str(dc_path), "config", "--quiet"], capture_output=True, text=True)
+        dc_doc = yaml.safe_load(dc_res["artifact"])
+
+        k8s_res = compile_ucadl(src, "kubernetes")
+        k8s_docs = [d for d in yaml.safe_load_all(k8s_res["artifact"]) if isinstance(d, dict)]
+        mp_eval = compile_ucadl(src, "mangopanel")["evaluation"]
+
+        return {
+            "target_1_mangopanel": {
+                "sqlite_persisted_after_reopen": bool(persisted_site and persisted_db and persisted_site["ssl_status"] == "active"),
+                "ols_vhost_rendered": vhconf_exists,
+                "quota_storage_mb": quota_json["storage_mb"],
+                "stack_compose_valid": mp_dc.returncode == 0,
+                "stack_services": sorted(mp_compose_doc.get("services", {}).keys()),
+                "constraint_statuses": {c["constraint"]: c["status"] for c in mp_eval["constraint_checks"]},
+            },
+            "target_2_docker_compose": {
+                "compose_valid": dc_proc.returncode == 0,
+                "web_domain_env": dc_doc["services"]["acme_web"]["environment"]["SITE_DOMAIN"],
+                "web_volume_mounted": any("/var/www/acme.example.com/public_html" in str(v) for v in dc_doc["services"]["acme_web"].get("volumes", [])),
+                "db_name_env": dc_doc["services"]["acme_db"]["environment"]["MARIADB_DATABASE"],
+                "constraint_statuses": {c["constraint"]: c["status"] for c in dc_res["evaluation"]["constraint_checks"]},
+            },
+            "target_3_kubernetes_contracts": {
+                "kinds": [d.get("kind") for d in k8s_docs],
+                "has_tls_ingress": any(d.get("kind") == "Ingress" and "tls" in d.get("spec", {}) for d in k8s_docs),
+                "has_db_secret": any(d.get("kind") == "Secret" and d["metadata"]["name"] == "acme-db-secret" for d in k8s_docs),
+                "constraint_statuses": {c["constraint"]: c["status"] for c in k8s_res["evaluation"]["constraint_checks"]},
+            },
+        }
 
 
 def verify_benchmarks_and_ablation():
@@ -248,6 +374,7 @@ def verify_benchmarks_and_ablation():
                 "fidelity": ev["semantic_fidelity_score"],
                 "expressiveness": ev["expressiveness_coverage"],
                 "counts": counts,
+                "constraint_checks": ev["constraint_checks"],
             }
             ablation[bname][target] = {
                 rname: round((sum(counts.get(k, 0) * w for k, w in rubric.items()) / n) * 100.0, 2)
@@ -259,5 +386,13 @@ def verify_benchmarks_and_ablation():
 if __name__ == "__main__":
     rt = verify_fresh_round_trip(multitenant=True)
     dv = validate_downstream_artifacts()
+    tt = verify_two_target_behaviour()
     bm, ab, fp = verify_benchmarks_and_ablation()
-    print(json.dumps({"round_trip_multitenant": rt, "downstream_validation": dv, "benchmarks": bm, "weight_ablation": ab, "authoring_footprint": fp}, indent=2))
+    print(json.dumps({
+        "round_trip_multitenant": rt,
+        "downstream_validation": dv,
+        "two_target_behaviour": tt,
+        "benchmarks": bm,
+        "weight_ablation": ab,
+        "authoring_footprint": fp,
+    }, indent=2))

@@ -35,16 +35,16 @@ KIND_ALIASES = {
     "hosting_account": "account",
 }
 
-# Reference attributes that create directed dependency edges between IR nodes.
-REFERENCE_FIELDS = {
-    "plan": "plan",
-    "account": "account",
-    "network": "network",
-    "firewall": "firewall",
-    "target": "workload",
-    "site": "site",
-    "storage": "storage",
-    "database": "data_service",
+# Reference attributes -> tuple of allowed target canonical kinds.
+REFERENCE_TARGET_KINDS = {
+    "plan": ("plan",),
+    "account": ("account",),
+    "network": ("network",),
+    "firewall": ("firewall",),
+    "target": ("workload", "site"),
+    "site": ("site",),
+    "storage": ("storage",),
+    "database": ("data_service",),
 }
 
 
@@ -104,7 +104,7 @@ class SemanticIR:
         return [n for n in self.nodes if n.kind == canonical]
 
     def topological_nodes(self) -> List[IRNode]:
-        """Return nodes ordered so dependencies appear before dependents."""
+        """Return nodes in dependency-first DAG order (Kahn's algorithm) with cycle detection."""
         rank_order = [
             "requirement",
             "plan",
@@ -122,7 +122,37 @@ class SemanticIR:
             "extension",
         ]
         rank_map = {k: idx for idx, k in enumerate(rank_order)}
-        return sorted(self.nodes, key=lambda n: (rank_map.get(n.kind, 99), n.name))
+        node_map = {n.id: n for n in self.nodes}
+        # edge.source depends on edge.target -> edge.target must precede edge.source
+        indegree: Dict[str, int] = {n.id: 0 for n in self.nodes}
+        dependents: Dict[str, List[str]] = {n.id: [] for n in self.nodes}
+        seen_pairs = set()
+        for e in self.edges:
+            if e.source in node_map and e.target in node_map and e.source != e.target:
+                pair = (e.target, e.source)
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    dependents[e.target].append(e.source)
+                    indegree[e.source] += 1
+
+        ready = sorted(
+            [nid for nid, deg in indegree.items() if deg == 0],
+            key=lambda nid: (rank_map.get(node_map[nid].kind, 99), node_map[nid].name),
+        )
+        ordered: List[IRNode] = []
+        while ready:
+            curr_id = ready.pop(0)
+            ordered.append(node_map[curr_id])
+            for dep_id in dependents[curr_id]:
+                indegree[dep_id] -= 1
+                if indegree[dep_id] == 0:
+                    ready.append(dep_id)
+            ready.sort(key=lambda nid: (rank_map.get(node_map[nid].kind, 99), node_map[nid].name))
+
+        if len(ordered) < len(self.nodes):
+            cycle_ids = sorted(nid for nid, deg in indegree.items() if deg > 0)
+            raise ValueError(f"Cyclic dependency detected in SemanticIR among nodes: {', '.join(cycle_ids)}")
+        return ordered
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -182,19 +212,26 @@ def build_semantic_ir(doc: DocumentNode) -> SemanticIR:
         if node.kind == "requirement":
             ir.requirements[node.name] = dict(node.constraints)
 
-    # Build dependency edges by resolving symbolic references
+    # Build dependency edges by resolving typed symbolic references without cross-kind guessing
     id_set = {n.id for n in ir.nodes}
     for node in ir.nodes:
-        for attr_key, target_kind in REFERENCE_FIELDS.items():
+        for attr_key, allowed_kinds in REFERENCE_TARGET_KINDS.items():
             ref_val = node.attributes.get(attr_key)
             if not isinstance(ref_val, str) or not ref_val.strip():
                 continue
-            candidate_id = f"{target_kind}.{ref_val}"
-            if candidate_id in id_set:
-                ir.edges.append(IREdge(source=node.id, target=candidate_id, relation=f"uses_{attr_key}"))
+            matched_id = None
+            for tkind in allowed_kinds:
+                cand = f"{tkind}.{ref_val}"
+                if cand in id_set:
+                    matched_id = cand
+                    break
+            if matched_id:
+                ir.edges.append(IREdge(source=node.id, target=matched_id, relation=f"uses_{attr_key}"))
             elif ref_val in name_index:
-                target_node = name_index[ref_val][0]
-                ir.edges.append(IREdge(source=node.id, target=target_node.id, relation=f"uses_{attr_key}"))
+                found_kinds = ", ".join(n.id for n in name_index[ref_val])
+                ir.warnings.append(
+                    f"Node '{node.id}' references {attr_key}='{ref_val}', expecting kind {allowed_kinds}, found incompatible node(s): {found_kinds}."
+                )
             else:
                 ir.warnings.append(
                     f"Node '{node.id}' references {attr_key}='{ref_val}', which is not declared in this UCADL document (will resolve against existing platform state during migration)."

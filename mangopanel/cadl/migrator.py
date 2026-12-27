@@ -324,6 +324,42 @@ def migrate_ucadl_to_mangopanel(
                                 (acc_id, address, quota_mb),
                             )
 
+                elif kind == "dns_zone":
+                    zone_name = str(attrs.get("domain") or attrs.get("zone_name") or name)
+                    acc_ref = str(attrs.get("account") or "")
+                    acc_id = known_accounts.get(acc_ref) or _resolve_account_id(conn, acc_ref)
+                    provider = str(attrs.get("provider") or "powerdns")
+                    existing = conn.execute("SELECT * FROM dns_zones WHERE zone_name = ?", (zone_name,)).fetchone()
+                    if existing:
+                        if existing["provider"] != provider:
+                            actions.append({"kind": "dns_zone", "name": zone_name, "action": "update", "provider": provider})
+                            if not dry_run:
+                                conn.execute("UPDATE dns_zones SET provider=? WHERE id=?", (provider, existing["id"]))
+                        else:
+                            actions.append({"kind": "dns_zone", "name": zone_name, "action": "noop_exists"})
+                    else:
+                        if not acc_id:
+                            errors.append(f"DNS zone '{zone_name}' could not resolve account '{acc_ref}'.")
+                            continue
+                        dom_row = conn.execute("SELECT id FROM domains WHERE name = ?", (zone_name,)).fetchone()
+                        if not dom_row:
+                            if not dry_run and acc_id > 0:
+                                cur = conn.execute(
+                                    "INSERT INTO domains (account_id, name, kind, status) VALUES (?, ?, 'managed', 'active')",
+                                    (acc_id, zone_name),
+                                )
+                                dom_id = cur.lastrowid
+                            else:
+                                dom_id = -1
+                        else:
+                            dom_id = dom_row["id"]
+                        actions.append({"kind": "dns_zone", "name": zone_name, "action": "create", "provider": provider})
+                        if not dry_run and acc_id > 0 and dom_id > 0:
+                            conn.execute(
+                                "INSERT INTO dns_zones (account_id, domain_id, zone_name, provider) VALUES (?, ?, ?, ?)",
+                                (acc_id, dom_id, zone_name, provider),
+                            )
+
                 elif kind == "schedule":
                     cmd = str(attrs.get("command") or "")
                     cron_expr = str(attrs.get("cron") or "0 * * * *")

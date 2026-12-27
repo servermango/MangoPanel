@@ -112,6 +112,7 @@ class EvaluationReport:
     total_nodes: int
     counts_by_fidelity: Dict[str, int] = field(default_factory=dict)
     diagnostics: List[CapabilityDiagnostic] = field(default_factory=list)
+    constraint_checks: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -122,7 +123,44 @@ class EvaluationReport:
             "total_nodes": self.total_nodes,
             "counts_by_fidelity": self.counts_by_fidelity,
             "diagnostics": [d.to_dict() for d in self.diagnostics],
+            "constraint_checks": self.constraint_checks,
         }
+
+
+def _evaluate_mandatory_constraints(ir: SemanticIR, target: str) -> List[Dict[str, str]]:
+    checks: List[Dict[str, str]] = []
+    for req_name, cdict in ir.requirements.items():
+        for ckey, cval in cdict.items():
+            if target == "docker_compose":
+                checks.append({
+                    "node_id": f"requirement.{req_name}",
+                    "constraint": f"{ckey}={cval}",
+                    "status": "FAIL",
+                    "detail": "Docker Compose has no native SLA/availability enforcement.",
+                })
+            else:
+                checks.append({
+                    "node_id": f"requirement.{req_name}",
+                    "constraint": f"{ckey}={cval}",
+                    "status": "UNVERIFIED_RUNTIME",
+                    "detail": f"Static metadata/alarm intent only on '{target}'; runtime SLA behavior requires live verification.",
+                })
+    for node in ir.nodes:
+        if node.kind == "site" and str(node.attributes.get("ssl_status", "")).lower() == "active":
+            if target == "mangopanel":
+                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "PASS", "detail": "Enforced by Caddy ACME TLS + OpenLiteSpeed vhost."})
+            elif target == "kubernetes":
+                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "PARTIAL", "detail": "TLS Ingress and placeholder TLS Secret emitted; requires live cert-manager/cert material."})
+            elif target == "docker_compose":
+                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "UNVERIFIED_RUNTIME", "detail": "Emitted as container env var; standalone Compose lacks automatic ACME termination."})
+            else:
+                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "UNVERIFIED_RUNTIME", "detail": "Requires ACM certificate ARN on AWS ALB HTTPS listener."})
+        if node.kind == "storage" and "inodes" in node.attributes:
+            if target == "mangopanel":
+                checks.append({"node_id": node.id, "constraint": f"inodes={node.attributes['inodes']}", "status": "PASS", "detail": "Enforced via MangoPanel plan inode_limit."})
+            else:
+                checks.append({"node_id": node.id, "constraint": f"inodes={node.attributes['inodes']}", "status": "UNVERIFIED_RUNTIME", "detail": f"Hard inode quotas are not enforced natively by '{target}'."})
+    return checks
 
 
 def evaluate_capabilities(ir: SemanticIR, target: str) -> EvaluationReport:
@@ -181,6 +219,7 @@ def evaluate_capabilities(ir: SemanticIR, target: str) -> EvaluationReport:
             )
         )
 
+    constraint_checks = _evaluate_mandatory_constraints(ir, target)
     n = len(ir.nodes)
     if n == 0:
         return EvaluationReport(
@@ -191,6 +230,7 @@ def evaluate_capabilities(ir: SemanticIR, target: str) -> EvaluationReport:
             total_nodes=0,
             counts_by_fidelity=counts,
             diagnostics=diagnostics,
+            constraint_checks=constraint_checks,
         )
 
     semantic_fidelity = (total_weight / n) * 100.0
@@ -206,4 +246,5 @@ def evaluate_capabilities(ir: SemanticIR, target: str) -> EvaluationReport:
         total_nodes=n,
         counts_by_fidelity=counts,
         diagnostics=diagnostics,
+        constraint_checks=constraint_checks,
     )

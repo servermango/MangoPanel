@@ -20,7 +20,7 @@ from mangopanel.cadl import (
 )
 from mangopanel.config import load_config
 from mangopanel.db import connect, seed_dev_data
-from scripts.verify_cadl_benchmarks import validate_downstream_artifacts, verify_fresh_round_trip
+from scripts.verify_cadl_benchmarks import validate_downstream_artifacts, verify_fresh_round_trip, verify_two_target_behaviour
 
 
 SAMPLE_UCADL = """
@@ -157,10 +157,14 @@ class UCADLUnitTests(unittest.TestCase):
         tf = compile_ucadl(SAMPLE_UCADL, target="terraform_aws")["artifact"]
         self.assertIn('memory                   = "2048"', tf)
         self.assertIn("network_configuration {", tf)
-        self.assertIn('variable "public_subnet_ids"', tf)
+        self.assertIn('resource "aws_subnet" "public_a"', tf)
+        self.assertNotIn("subnet-00000000", tf)
         self.assertIn("aws_efs_file_system", tf)
+        self.assertIn("efs_volume_configuration", tf)
+        self.assertIn("mountPoints", tf)
         self.assertIn("aws_iam_role", tf)
         self.assertIn("aws_db_subnet_group", tf)
+        self.assertIn('identifier                  = "thesis-demo-thesis-db"', tf)
 
         dc = compile_ucadl(SAMPLE_UCADL, target="docker_compose")["artifact"]
         self.assertIn("thesis_disk:/var/www/thesis-demo.example.com/public_html", dc)
@@ -169,6 +173,9 @@ class UCADLUnitTests(unittest.TestCase):
         k8s = compile_ucadl(SAMPLE_UCADL, target="kubernetes")["artifact"]
         self.assertIn("kind: StatefulSet", k8s)
         self.assertIn("kind: ResourceQuota", k8s)
+        self.assertIn("kind: Secret", k8s)
+        self.assertIn("kind: Ingress", k8s)
+        self.assertIn("thesis-portal-tls", k8s)
         self.assertIn("volumeClaimTemplates:", k8s)
         self.assertIn("claimName: thesis-disk-pvc", k8s)
         self.assertIn('value: "thesis-demo.example.com"', k8s)
@@ -306,8 +313,78 @@ architecture ecommerce_aws_prod {
             self.assertEqual(res["docker_compose_config_rc"], 0, f"{bname}: {res['docker_compose_stderr']}")
             self.assertEqual(res["docker_compose_stderr"], "", f"{bname} compose warning: {res['docker_compose_stderr']}")
             self.assertTrue(res["k8s_schema_valid"], f"{bname} k8s invalid")
+            self.assertTrue(res["k8s_secret_refs_resolved"])
+            self.assertTrue(res["k8s_service_selectors_resolved"])
+            self.assertTrue(res["k8s_ingress_resolved"])
             self.assertTrue(res["hcl_braces_balanced"], f"{bname} hcl unbalanced")
             self.assertEqual(res["hcl_undeclared_vars"], [], f"{bname} undeclared vars")
+            self.assertEqual(res["hcl_semicolon_block_violations"], 0)
+            self.assertTrue(res["hcl_rds_identifiers_valid"])
+            self.assertFalse(res["hcl_dummy_subnets"])
+            self.assertTrue(res["hcl_efs_mounted_in_ecs"])
+
+    def test_graph_cycle_detection_and_typed_reference_mismatch(self):
+        mismatch_src = 'architecture bad_ref { plan p1 { memory_mb: 1024 } site s1 { domain: "x.test", account: p1 } }'
+        ir = build_semantic_ir(parse_ucadl(mismatch_src))
+        self.assertTrue(any("expecting kind" in w for w in ir.warnings))
+        with self.assertRaises(ValueError):
+            compile_ucadl(mismatch_src, target="terraform_aws", strict_references=True)
+
+        # Synthetic cycle in IR edges must fail topological ordering
+        from mangopanel.cadl.ir import IREdge
+        ir2 = build_semantic_ir(parse_ucadl('architecture cyc { network n1 { exposure: public } network n2 { exposure: public } }'))
+        ir2.edges.append(IREdge("network.n1", "network.n2", "uses_network"))
+        ir2.edges.append(IREdge("network.n2", "network.n1", "uses_network"))
+        with self.assertRaises(ValueError):
+            ir2.topological_nodes()
+
+    def test_migration_update_rollback_dns_zone_and_concurrency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "mp_rb.sqlite3"
+            seed_dev_data(db_path, Path(tmp) / "acc")
+            with connect(db_path) as conn:
+                res1 = migrate_ucadl_to_mangopanel(conn, SAMPLE_UCADL, dry_run=False)
+                self.assertTrue(res1["applied"])
+
+                # 1. Changed fields update (plan memory_mb, site php_version, mailbox quota, cron schedule + dns_zone)
+                updated_src = SAMPLE_UCADL.replace("memory_mb: 4096", "memory_mb: 8192").replace('php_version: "8.3"', 'php_version: "8.4"').replace("quota_mb: 2048", "quota_mb: 4096").replace(
+                    "}\n}", "}\n  dns_zone thesis_dns {\n    domain: \"thesis-demo.example.com\"\n    account: thesis_user\n    provider: \"cloudflare\"\n  }\n}"
+                )
+                upd = migrate_ucadl_to_mangopanel(conn, updated_src, dry_run=False)
+                self.assertTrue(upd["applied"])
+                self.assertGreaterEqual(upd["action_summary"].get("update", 0), 3)
+                self.assertEqual(upd["action_summary"].get("create", 0), 1)
+                self.assertEqual(conn.execute("SELECT memory_mb FROM plans WHERE name='Thesis Pro'").fetchone()["memory_mb"], 8192)
+                self.assertEqual(conn.execute("SELECT php_version FROM websites WHERE domain='thesis-demo.example.com'").fetchone()["php_version"], "8.4")
+                self.assertEqual(conn.execute("SELECT provider FROM dns_zones WHERE zone_name='thesis-demo.example.com'").fetchone()["provider"], "cloudflare")
+
+                # 2. Mid-flight failure MUST roll back earlier valid INSERTs atomically
+                broken_src = """
+                architecture partial_fail {
+                  plan rollback_plan { name: "Rollback Plan" memory_mb: 2048 storage_mb: 10240 }
+                  account rollback_acct { username: "rb01" plan: rollback_plan }
+                  site broken_site { domain: "broken-rb.example.com" account: nonexistent_account_999 }
+                }
+                """
+                rb = migrate_ucadl_to_mangopanel(conn, broken_src, dry_run=False)
+                self.assertFalse(rb["applied"])
+                self.assertTrue(rb["errors"])
+                self.assertIsNone(conn.execute("SELECT id FROM plans WHERE name='Rollback Plan'").fetchone())
+                self.assertIsNone(conn.execute("SELECT id FROM hosting_accounts WHERE username='rb01'").fetchone())
+
+    def test_constraint_checks_and_two_target_behaviour(self):
+        comp = compile_ucadl(SAMPLE_UCADL, target="docker_compose")
+        checks = comp["evaluation"]["constraint_checks"]
+        self.assertTrue(any(c["status"] == "FAIL" for c in checks))
+        self.assertTrue(any(c["status"] == "UNVERIFIED_RUNTIME" for c in checks))
+
+        tt = verify_two_target_behaviour()
+        self.assertTrue(tt["target_1_mangopanel"]["sqlite_persisted_after_reopen"])
+        self.assertTrue(tt["target_1_mangopanel"]["stack_compose_valid"])
+        self.assertTrue(tt["target_2_docker_compose"]["compose_valid"])
+        self.assertTrue(tt["target_2_docker_compose"]["web_volume_mounted"])
+        self.assertTrue(tt["target_3_kubernetes_contracts"]["has_tls_ingress"])
+        self.assertTrue(tt["target_3_kubernetes_contracts"]["has_db_secret"])
 
     def test_multitenant_fresh_instance_roundtrip(self):
         rt = verify_fresh_round_trip(multitenant=True)
@@ -319,7 +396,8 @@ architecture ecommerce_aws_prod {
         self.assertEqual(rt["record_counts"]["databases"], 4)
         self.assertEqual(rt["record_counts"]["mailboxes"], 5)
         self.assertEqual(rt["record_counts"]["cron_jobs"], 4)
-        self.assertEqual(rt["repeat_summary"].get("noop_exists"), 30)
+        self.assertEqual(rt["record_counts"]["dns_zones"], 1)
+        self.assertEqual(rt["repeat_summary"].get("noop_exists"), 31)
 
     def test_export_and_migrate_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
