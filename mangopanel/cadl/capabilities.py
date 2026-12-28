@@ -148,7 +148,7 @@ def _evaluate_mandatory_constraints(ir: SemanticIR, target: str) -> List[Dict[st
     for node in ir.nodes:
         if node.kind == "site" and str(node.attributes.get("ssl_status", "")).lower() == "active":
             if target == "mangopanel":
-                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "PASS", "detail": "Enforced by Caddy ACME TLS + OpenLiteSpeed vhost."})
+                checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "PASS", "detail": "Configuration rendered in OpenLiteSpeed vhost & ACME TLS flag (live handshake not tested offline)."})
             elif target == "kubernetes":
                 checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "PARTIAL", "detail": "TLS Ingress and placeholder TLS Secret emitted; requires live cert-manager/cert material."})
             elif target == "docker_compose":
@@ -157,7 +157,7 @@ def _evaluate_mandatory_constraints(ir: SemanticIR, target: str) -> List[Dict[st
                 checks.append({"node_id": node.id, "constraint": "ssl_status=active", "status": "UNVERIFIED_RUNTIME", "detail": "Requires ACM certificate ARN on AWS ALB HTTPS listener."})
         if node.kind == "storage" and "inodes" in node.attributes:
             if target == "mangopanel":
-                checks.append({"node_id": node.id, "constraint": f"inodes={node.attributes['inodes']}", "status": "PASS", "detail": "Enforced via MangoPanel plan inode_limit."})
+                checks.append({"node_id": node.id, "constraint": f"inodes={node.attributes['inodes']}", "status": "PASS", "detail": "Configuration stored in SQLite plans & quota.json (OS quota enforcement not tested offline)."})
             else:
                 checks.append({"node_id": node.id, "constraint": f"inodes={node.attributes['inodes']}", "status": "UNVERIFIED_RUNTIME", "detail": f"Hard inode quotas are not enforced natively by '{target}'."})
     return checks

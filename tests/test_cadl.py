@@ -316,12 +316,14 @@ architecture ecommerce_aws_prod {
             self.assertTrue(res["k8s_secret_refs_resolved"])
             self.assertTrue(res["k8s_service_selectors_resolved"])
             self.assertTrue(res["k8s_ingress_resolved"])
+            self.assertTrue(res["k8s_quota_admission_ok"])
             self.assertTrue(res["hcl_braces_balanced"], f"{bname} hcl unbalanced")
             self.assertEqual(res["hcl_undeclared_vars"], [], f"{bname} undeclared vars")
             self.assertEqual(res["hcl_semicolon_block_violations"], 0)
             self.assertTrue(res["hcl_rds_identifiers_valid"])
             self.assertFalse(res["hcl_dummy_subnets"])
-            self.assertTrue(res["hcl_efs_mounted_in_ecs"])
+            self.assertTrue(res["hcl_efs_mounted_and_2049_open"])
+            self.assertTrue(res["hcl_igw_and_default_route"])
 
     def test_graph_cycle_detection_and_typed_reference_mismatch(self):
         mismatch_src = 'architecture bad_ref { plan p1 { memory_mb: 1024 } site s1 { domain: "x.test", account: p1 } }'

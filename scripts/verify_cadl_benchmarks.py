@@ -234,12 +234,23 @@ def validate_downstream_artifacts():
                             sname = p.get("backend", {}).get("service", {}).get("name")
                             if sname and sname not in services:
                                 ingress_ok = False
+            has_quota = any(d.get("kind") == "ResourceQuota" for d in k8s_docs)
+            has_limit_range = any(d.get("kind") == "LimitRange" for d in k8s_docs)
+            containers_have_limits = True
+            for d in k8s_docs:
+                if d.get("kind") in {"Deployment", "StatefulSet"}:
+                    for c in d.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+                        lims = c.get("resources", {}).get("limits", {})
+                        if "cpu" not in lims or "memory" not in lims:
+                            containers_have_limits = False
+            k8s_quota_admission_ok = (not has_quota) or (has_limit_range and containers_have_limits)
+
             k8s_ok = bool(k8s_docs) and all(
                 "apiVersion" in d and "kind" in d and "metadata" in d and "name" in d["metadata"] for d in k8s_docs
-            ) and secret_refs_ok and svc_selectors_ok and ingress_ok
+            ) and secret_refs_ok and svc_selectors_ok and ingress_ok and k8s_quota_admission_ok
 
             # 3. Terraform HCL grammar/attribute validation (no multi-assignment single-line blocks,
-            #    hyphenated RDS identifiers, real subnets, mounted EFS volumes)
+            #    hyphenated RDS identifiers, real subnets + IGW/route table, EFS mounted + TCP 2049)
             tf_hcl = compile_ucadl(src, "terraform_aws")["artifact"]
             braces_balanced = tf_hcl.count("{") == tf_hcl.count("}")
             declared_vars = set(re.findall(r'variable\s+"([a-zA-Z0-9_]+)"', tf_hcl))
@@ -253,7 +264,10 @@ def validate_downstream_artifacts():
             rds_ids_valid = all(bool(re.match(r"^[a-z][a-z0-9-]*$", rid)) for rid in rds_ids)
             has_dummy_subnets = "subnet-00000000" in tf_hcl
             efs_mounted_ok = ("aws_efs_file_system" not in tf_hcl) or (
-                "efs_volume_configuration" in tf_hcl and "mountPoints" in tf_hcl
+                "efs_volume_configuration" in tf_hcl and "mountPoints" in tf_hcl and "from_port       = 2049" in tf_hcl
+            )
+            igw_route_ok = ("assign_public_ip = true" not in tf_hcl) or (
+                "aws_internet_gateway" in tf_hcl and "aws_route_table" in tf_hcl and "0.0.0.0/0" in tf_hcl
             )
 
             validation[bname] = {
@@ -264,12 +278,14 @@ def validate_downstream_artifacts():
                 "k8s_secret_refs_resolved": secret_refs_ok,
                 "k8s_service_selectors_resolved": svc_selectors_ok,
                 "k8s_ingress_resolved": ingress_ok,
+                "k8s_quota_admission_ok": k8s_quota_admission_ok,
                 "hcl_braces_balanced": braces_balanced,
                 "hcl_undeclared_vars": undeclared_vars,
                 "hcl_semicolon_block_violations": len(single_line_semicolon_blocks),
                 "hcl_rds_identifiers_valid": rds_ids_valid,
                 "hcl_dummy_subnets": has_dummy_subnets,
-                "hcl_efs_mounted_in_ecs": efs_mounted_ok,
+                "hcl_efs_mounted_and_2049_open": efs_mounted_ok,
+                "hcl_igw_and_default_route": igw_route_ok,
             }
     return validation
 
